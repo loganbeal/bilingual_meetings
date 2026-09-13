@@ -347,6 +347,25 @@
             transform: scale(1.1) rotate(90deg);
         }
 
+        .audio-btn {
+            position: fixed;
+            bottom: 20px;
+            left: 20px;
+            padding: 12px 18px;
+            border: none;
+            border-radius: 10px;
+            background: #4CAF50;
+            color: white;
+            font-weight: 600;
+            cursor: pointer;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+            z-index: 1000;
+        }
+
+        .audio-btn.enabled {
+            background: #555;
+        }
+
         /* Message Toast */
         .toast {
             position: fixed;
@@ -473,8 +492,13 @@
                     <option value="elders_quorum">Elders Quorum</option>
                     <option value="relief_society">Relief Society</option>
                     <option value="youth">Youth</option>
+                    <option value="council">Council</option>
                     <option value="custom">Custom Session...</option>
                 </select>
+
+                <div id="council-password-input" class="custom-session">
+                    <input type="password" id="council-password" placeholder="Council password" autocomplete="current-password">
+                </div>
 
                 <div id="custom-session-input" class="custom-session">
                     <input type="text" id="custom-session-id" placeholder="Enter custom session ID">
@@ -521,6 +545,7 @@
         </div>
 
         <button class="settings-btn" onclick="openSettings()">⚙️</button>
+        <button class="audio-btn" id="audio-btn" onclick="enableAudio()">Enable translated audio</button>
     </div>
 
     <!-- Settings Modal -->
@@ -555,6 +580,10 @@
         let currentSessionId = null;
         let preferredLanguage = 'en';
         let isConnected = false;
+        let audioContext = null;
+        let audioProcessor = null;
+        let audioBuffer = [];
+        let audioEnabled = false;
 
         // Translation history
         let translations = [];
@@ -568,6 +597,8 @@
         const sessionSelect = document.getElementById('session-select');
         const customSessionInput = document.getElementById('custom-session-input');
         const customSessionId = document.getElementById('custom-session-id');
+        const councilPasswordInput = document.getElementById('council-password-input');
+        const councilPassword = document.getElementById('council-password');
         const languageOptions = document.querySelectorAll('.language-option');
         const sessionNameBadge = document.getElementById('session-name');
         const languageNameBadge = document.getElementById('language-name');
@@ -575,6 +606,7 @@
         const statusText = document.getElementById('status-text');
         const translationContainer = document.getElementById('translation-container');
         const settingsModal = document.getElementById('settings-modal');
+        const audioButton = document.getElementById('audio-btn');
 
         // ====================================================================
         // Session Selection
@@ -586,6 +618,7 @@
             } else {
                 customSessionInput.classList.remove('show');
             }
+            councilPasswordInput.classList.toggle('show', e.target.value === 'council');
         });
 
         // Language selection
@@ -594,8 +627,62 @@
                 languageOptions.forEach(opt => opt.classList.remove('selected'));
                 option.classList.add('selected');
                 preferredLanguage = option.dataset.lang;
+                clearAudioBuffer();
             });
         });
+
+        function enableAudio() {
+            if (!audioContext) {
+                audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+                audioProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+                audioProcessor.onaudioprocess = (event) => {
+                    const output = event.outputBuffer.getChannelData(0);
+                    for (let index = 0; index < output.length; index++) {
+                        output[index] = audioBuffer.length ? audioBuffer.shift() : 0;
+                    }
+                };
+                audioProcessor.connect(audioContext.destination);
+            }
+
+            audioContext.resume();
+            audioEnabled = true;
+            audioButton.textContent = 'Translated audio enabled';
+            audioButton.classList.add('enabled');
+        }
+
+        function clearAudioBuffer() {
+            audioBuffer = [];
+        }
+
+        function stopAudio() {
+            clearAudioBuffer();
+            if (audioProcessor) {
+                audioProcessor.disconnect();
+                audioProcessor = null;
+            }
+            if (audioContext) {
+                audioContext.close();
+                audioContext = null;
+            }
+            audioEnabled = false;
+            audioButton.textContent = 'Enable translated audio';
+            audioButton.classList.remove('enabled');
+        }
+
+        function handleTtsAudio(data) {
+            if (!audioEnabled || data.session_id !== currentSessionId ||
+                data.target_language !== preferredLanguage) {
+                return;
+            }
+
+            const bytes = data.audio instanceof ArrayBuffer
+                ? new Uint8Array(data.audio)
+                : new Uint8Array(data.audio.buffer || data.audio);
+            const samples = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
+            for (let index = 0; index < samples.length; index++) {
+                audioBuffer.push(samples[index] / 32768);
+            }
+        }
 
         function connectToSession() {
             let sessionId = sessionSelect.value;
@@ -606,6 +693,12 @@
                     showToast('Please enter a custom session ID', 'error');
                     return;
                 }
+            }
+
+            if (sessionId === 'council' && !councilPassword.value) {
+                showToast('Please enter the council password', 'error');
+                councilPassword.focus();
+                return;
             }
 
             currentSessionId = sessionId;
@@ -626,7 +719,8 @@
                 'sunday_school': 'Sunday School',
                 'elders_quorum': 'Elders Quorum',
                 'relief_society': 'Relief Society',
-                'youth': 'Youth'
+                'youth': 'Youth',
+                'council': 'Council'
             };
             return names[sessionId] || sessionId.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
         }
@@ -653,7 +747,9 @@
 
                 // Join the session room
                 socket.emit('join_session', {
-                    session_id: currentSessionId
+                    session_id: currentSessionId,
+                    password: currentSessionId === 'council' ? councilPassword.value : undefined,
+                    preferred_language: preferredLanguage
                 });
             });
 
@@ -674,6 +770,8 @@
                 handleTranslationUpdate(data);
             });
 
+            socket.on('tts_audio', handleTtsAudio);
+
             // Errors
             socket.on('translation_error', (data) => {
                 console.error('Translation error:', data);
@@ -685,6 +783,7 @@
                 console.log('Disconnected:', reason);
                 isConnected = false;
                 updateStatus('Disconnected', false);
+                clearAudioBuffer();
                 showToast('Connection lost. Reconnecting...', 'error');
             });
 
@@ -697,7 +796,9 @@
 
                 // Rejoin session
                 socket.emit('join_session', {
-                    session_id: currentSessionId
+                    session_id: currentSessionId,
+                    password: currentSessionId === 'council' ? councilPassword.value : undefined,
+                    preferred_language: preferredLanguage
                 });
             });
         }
@@ -888,6 +989,8 @@
                 });
                 socket.disconnect();
             }
+
+            stopAudio();
 
             // Reset to selection screen
             closeSettings();

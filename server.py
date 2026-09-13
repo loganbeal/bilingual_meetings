@@ -13,6 +13,7 @@ import os
 import sys
 import time
 import json
+import base64
 import queue
 import threading
 import logging
@@ -75,12 +76,18 @@ class Config:
     # Session Configuration
     MAX_SESSIONS = 10
     DEFAULT_SESSION_DURATION = 90  # minutes
-    MAX_SESSION_HOURS = 8          # Auto-stop sessions older than this (prevents runaway memory)
+    MAX_SESSION_HOURS = 5         # Auto-stop sessions older than this (prevents runaway memory)
+    COUNCIL_PASSWORD = os.getenv('COUNCIL_PASSWORD', '')
 
     # Translation Language Configuration
     # Language A is always English. Language B is configurable.
     LANGUAGE_A = 'en'
     LANGUAGE_B = os.getenv('LANGUAGE_B', 'es')  # Default: Spanish
+
+    # Soniox Text-to-Speech configuration
+    TTS_ENABLED = os.getenv('TTS_ENABLED', 'true').lower() == 'true'
+    TTS_VOICE = os.getenv('TTS_VOICE', 'Maya')
+    TTS_SAMPLE_RATE = 24000
 
     # Supported translation languages (Soniox 2-letter codes)
     SUPPORTED_LANGUAGES = ['zh', 'en', 'fr', 'it', 'ko', 'pt', 'es', 'vi','nl']
@@ -114,6 +121,7 @@ class SonioxClient:
         
         # Thread-safe audio queue
         self.audio_queue = queue.Queue(maxsize=1000)
+        self.tts_queue = queue.Queue(maxsize=100)
         
         # Control flags
         self.is_active = False
@@ -121,7 +129,9 @@ class SonioxClient:
         
         # Threading
         self.worker_thread: Optional[threading.Thread] = None
+        self.tts_thread: Optional[threading.Thread] = None
         self._watchdog_timer: Optional[threading.Timer] = None
+        self._tts_utterance_id = 0
         
         # Statistics
         self.bytes_sent = 0
@@ -148,6 +158,11 @@ class SonioxClient:
                 name=f"soniox-worker-{self.session_id}")
         
         self.worker_thread.start()
+        if not self.testing_mode and Config.TTS_ENABLED and Config.SONIOX_ENABLED:
+            self.tts_thread = threading.Thread(
+                target=self._tts_worker, daemon=True,
+                name=f"soniox-tts-{self.session_id}")
+            self.tts_thread.start()
         logger.info(f"[{self.session_id}] Worker thread started")
         self._schedule_watchdog()
     
@@ -156,6 +171,10 @@ class SonioxClient:
         logger.info(f"[{self.session_id}] Stopping...")
         self.is_active = False
         self.should_stop.set()
+        try:
+            self.tts_queue.put_nowait(None)
+        except queue.Full:
+            pass
 
         # Cancel watchdog so it doesn't try to restart us after we stop
         if self._watchdog_timer:
@@ -164,6 +183,8 @@ class SonioxClient:
         
         if self.worker_thread and self.worker_thread.is_alive():
             self.worker_thread.join(timeout=5)
+        if self.tts_thread and self.tts_thread.is_alive():
+            self.tts_thread.join(timeout=5)
         
         logger.info(f"[{self.session_id}] Stopped. Stats: {self.bytes_sent} bytes sent, {self.results_received} results received")
 
@@ -300,6 +321,104 @@ class SonioxClient:
             logger.error(f"[{self.session_id}] Testing worker error: {e}", exc_info=True)
         finally:
             logger.info(f"[{self.session_id}] Testing worker stopped")
+
+    def _queue_tts(self, original_lang: str, translated_text: str):
+        """Queue one finalized translated utterance for personal-device audio."""
+        if not translated_text or original_lang not in (Config.LANGUAGE_A, self.language_b):
+            return
+
+        target_language = self.language_b if original_lang == Config.LANGUAGE_A else Config.LANGUAGE_A
+        self._tts_utterance_id += 1
+        item = (self._tts_utterance_id, target_language, translated_text)
+        try:
+            self.tts_queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self.tts_queue.get_nowait()
+                self.tts_queue.put_nowait(item)
+                logger.warning(f"[{self.session_id}] TTS queue full, dropping oldest utterance")
+            except queue.Empty:
+                pass
+
+    def _tts_worker(self):
+        """Synthesize finalized translations and broadcast binary audio chunks."""
+        try:
+            from websockets.sync.client import connect
+            from websockets.exceptions import ConnectionClosed
+        except ImportError:
+            logger.warning(f"[{self.session_id}] TTS disabled: websockets library unavailable")
+            return
+
+        tts_url = "wss://tts-rt.soniox.com/tts-websocket"
+
+        while not self.should_stop.is_set():
+            try:
+                with connect(tts_url, open_timeout=10, close_timeout=5) as ws:
+                    while not self.should_stop.is_set():
+                        try:
+                            item = self.tts_queue.get(timeout=0.5)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            return
+
+                        utterance_id, target_language, text = item
+                        stream_id = f"{self.session_id}-{utterance_id}"
+                        ws.send(json.dumps({
+                            "api_key": Config.SONIOX_API_KEY,
+                            "stream_id": stream_id,
+                            "model": "tts-rt-v2",
+                            "voice": Config.TTS_VOICE,
+                            "language": target_language,
+                            "audio_format": "pcm_s16le",
+                            "sample_rate": Config.TTS_SAMPLE_RATE
+                        }))
+                        ws.send(json.dumps({
+                            "stream_id": stream_id,
+                            "text": text,
+                            "text_end": True
+                        }))
+
+                        while not self.should_stop.is_set():
+                            response = json.loads(ws.recv())
+                            if response.get('error_code') is not None:
+                                self._broadcast_error(
+                                    f"TTS {response['error_code']}: {response.get('error_message', 'Unknown error')}"
+                                )
+                                break
+
+                            audio_b64 = response.get('audio')
+                            if audio_b64:
+                                self.socketio.emit('tts_audio', {
+                                    'session_id': self.session_id,
+                                    'target_language': target_language,
+                                    'utterance_id': utterance_id,
+                                    'sample_rate': Config.TTS_SAMPLE_RATE,
+                                    'audio': base64.b64decode(audio_b64)
+                                }, room=self.session_id)
+
+                            if response.get('terminated'):
+                                break
+            except ConnectionClosed:
+                if not self.should_stop.is_set():
+                    logger.warning(f"[{self.session_id}] TTS connection closed; reconnecting")
+            except Exception as e:
+                if not self.should_stop.is_set():
+                    logger.error(f"[{self.session_id}] TTS worker error: {e}", exc_info=True)
+                    time.sleep(2)
+
+    def _broadcast_source_audio(self, audio_chunk: bytes):
+        """Broadcast source audio metadata for future client playback consumers."""
+        if not audio_chunk:
+            return
+        try:
+            self.socketio.emit('source_audio', {
+                'session_id': self.session_id,
+                'sample_rate': Config.AUDIO_RATE,
+                'audio': audio_chunk
+            }, room=self.session_id)
+        except Exception as e:
+            logger.error(f"[{self.session_id}] Error broadcasting source audio: {e}")
     
     def _soniox_worker(self):
         """
@@ -557,6 +676,7 @@ class SonioxClient:
                                     # Separate original and translated tokens
                                     original_tokens = []
                                     translated_tokens = []
+                                    packet_source_languages = []
                                     
                                     logger.info(f"[{self.session_id}] Tokens: {tokens}")
                                     for token in tokens:
@@ -570,10 +690,25 @@ class SonioxClient:
                                         
                                         if translation_status == 'translation':
                                             translated_tokens.append(token)
+                                            source_language = token.get('source_language')
+                                            if source_language:
+                                                packet_source_languages.append(source_language)
                                         elif translation_status == 'original' or translation_status == 'none':
                                             original_tokens.append(token)
                                             if language:
                                                 current_language = language
+
+                                    if packet_source_languages:
+                                        current_language = packet_source_languages[0]
+
+                                    logger.debug(
+                                        f"[{self.session_id}] Token grouping: "
+                                        f"original_languages={[t.get('language') for t in original_tokens]}, "
+                                        f"translation_sources={packet_source_languages}, "
+                                        f"original_final={any(t.get('is_final') for t in original_tokens)}, "
+                                        f"translation_final={any(t.get('is_final') for t in translated_tokens)}, "
+                                        f"selected_source={current_language}"
+                                    )
                                     
                                     # Determine if the phrase is fully final
                                     has_orig_final = any(t.get('is_final') for t in original_tokens)
@@ -619,6 +754,8 @@ class SonioxClient:
                                                     translated_text=translated_text,
                                                     is_final=True
                                                 )
+                                                if has_orig_final and has_trans_final:
+                                                    current_language = None
                                         else:
                                             # If we broadcast a non-final text, a new phrase is building
                                             last_final_orig = None
@@ -686,6 +823,8 @@ class SonioxClient:
         try:
             # Broadcast to session room
             self.socketio.emit('translation_update', message, room=self.session_id)
+            if is_final and not self.testing_mode and Config.TTS_ENABLED:
+                self._queue_tts(original_lang, translated_text)
         except Exception as e:
             logger.error(f"[{self.session_id}] Error broadcasting translation: {e}")
         
@@ -787,6 +926,7 @@ class AudioCapture:
         
         if self.is_active and in_data:
             self.soniox_client.add_audio(in_data)
+            self.soniox_client._broadcast_source_audio(in_data)
         
         return (None, pyaudio.paContinue)
     
@@ -1200,6 +1340,22 @@ def handle_join_session(data):
     Data: { "session_id": "main" }
     """
     session_id = data.get('session_id', 'main')
+
+    if session_id == 'council':
+        if not Config.COUNCIL_PASSWORD:
+            emit('join_response', {
+                'success': False,
+                'session_id': session_id,
+                'message': 'Council access is not configured'
+            })
+            return
+        if data.get('password', '') != Config.COUNCIL_PASSWORD:
+            emit('join_response', {
+                'success': False,
+                'session_id': session_id,
+                'message': 'Invalid council password'
+            })
+            return
     
     # Join the session room
     join_room(session_id)
@@ -1313,6 +1469,7 @@ def handle_stream_audio(data):
     
     # Feed audio to Soniox client
     session['soniox_client'].add_audio(audio_bytes)
+    session['soniox_client']._broadcast_source_audio(audio_bytes)
 
 
 # ============================================================================

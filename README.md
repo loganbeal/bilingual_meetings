@@ -123,6 +123,13 @@ TESTING_MODE=false
 DEBUG=false
 HOST=0.0.0.0
 PORT=5000
+
+# Optional basic access gate for the private council session
+COUNCIL_PASSWORD=choose-a-shared-password
+
+# Personal-device translated audio
+TTS_ENABLED=true
+TTS_VOICE=Maya
 ```
 
 ### Getting a Soniox API Key
@@ -239,12 +246,17 @@ sudo systemctl start church-translation.service
 - Language preference selection
 - Mobile-optimized UI
 - Low bandwidth usage
+- Optional translated audio from Soniox Text-to-Speech
 
 **Setup**:
 1. Attendees open `/personal` on their phones
 2. Select session (e.g., "main", "youth")
 3. Choose preferred language (English or Español)
 4. View translations in real-time
+
+Click **Enable translated audio** to hear Soniox's translated speech. The page stays
+silent when the selected language matches the speaker's original language, since listeners
+can hear the original meeting audio directly. Projector pages remain silent.
 
 #### 🎤 **Audio Streamer** (`/streamer`)
 
@@ -273,6 +285,12 @@ The system supports multiple simultaneous sessions:
 - **custom**: Any custom session ID
 
 Each session is isolated—clients only receive translations from their joined session.
+
+The `council` session is protected by the shared `COUNCIL_PASSWORD` value. Users enter
+that password when joining from the personal or projector page. This is a basic deterrent
+against accidental access, not a full authentication system; rotate it by changing the
+environment value and restarting the server. The council password is never returned by
+the health or session APIs.
 
 ---
 

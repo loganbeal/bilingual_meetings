@@ -34,7 +34,7 @@ except ImportError as e:
 # Configuration for Soniox
 config = {
     "api_key": SONIOX_API_KEY,
-    "model": "stt-rt-v3",
+    "model": "stt-rt-v4",
     
     # Enable language identification and hints
     "language_hints": ["en", "es"],

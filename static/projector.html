@@ -342,11 +342,16 @@
                 <option value="elders_quorum">Elders Quorum</option>
                 <option value="relief_society">Relief Society</option>
                 <option value="youth">Youth</option>
+                <option value="council">Council</option>
                 <option value="custom">Custom Session...</option>
             </select>
 
             <div id="custom-session-input" class="custom-session">
                 <input type="text" id="custom-session-id" placeholder="Enter custom session ID">
+            </div>
+
+            <div id="council-password-input" class="custom-session">
+                <input type="password" id="council-password" placeholder="Council password" autocomplete="current-password">
             </div>
 
             <button class="btn btn-primary" onclick="connectToSession()">Connect</button>
@@ -384,9 +389,11 @@
             </div>
         </div>
 
+        <!-- Remove the footer for max viewing space
         <div class="footer">
             <span id="footer-text">Real-Time Bilingual Translation System</span>
         </div>
+        -->
     </div>
 
     <script>
@@ -410,6 +417,8 @@
         const sessionSelect = document.getElementById('session-select');
         const customSessionInput = document.getElementById('custom-session-input');
         const customSessionId = document.getElementById('custom-session-id');
+        const councilPasswordInput = document.getElementById('council-password-input');
+        const councilPassword = document.getElementById('council-password');
         const sessionNameBadge = document.getElementById('session-name');
         const statusDot = document.getElementById('status-dot');
         const statusText = document.getElementById('status-text');
@@ -428,6 +437,7 @@
             } else {
                 customSessionInput.classList.remove('show');
             }
+            councilPasswordInput.classList.toggle('show', e.target.value === 'council');
         });
 
         function connectToSession() {
@@ -439,6 +449,12 @@
                     showMessage('Please enter a custom session ID', 'error');
                     return;
                 }
+            }
+
+            if (sessionId === 'council' && !councilPassword.value) {
+                showMessage('Please enter the council password', 'error');
+                councilPassword.focus();
+                return;
             }
 
             currentSessionId = sessionId;
@@ -458,7 +474,8 @@
                 'sunday_school': 'Sunday School',
                 'elders_quorum': 'Elders Quorum',
                 'relief_society': 'Relief Society',
-                'youth': 'Youth'
+                'youth': 'Youth',
+                'council': 'Council'
             };
             return names[sessionId] || sessionId.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
         }
@@ -485,7 +502,8 @@
 
                 // Join the session room
                 socket.emit('join_session', {
-                    session_id: currentSessionId
+                    session_id: currentSessionId,
+                    password: currentSessionId === 'council' ? councilPassword.value : undefined
                 });
             });
 
@@ -529,7 +547,8 @@
 
                 // Rejoin session
                 socket.emit('join_session', {
-                    session_id: currentSessionId
+                    session_id: currentSessionId,
+                    password: currentSessionId === 'council' ? councilPassword.value : undefined
                 });
             });
         }
