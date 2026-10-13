@@ -676,6 +676,7 @@
                 option.classList.toggle('selected', option.dataset.languageRole === role);
             });
             languageNameBadge.textContent = getLanguageName(preferredLanguage);
+            syncAudioSubscription();
         }
 
         // ====================================================================
@@ -724,6 +725,7 @@
                 await audioContext.resume();
                 audioEnabled = true;
                 updateAudioButton();
+                syncAudioSubscription();
             } catch (error) {
                 console.error('Error enabling translated audio:', error);
                 showToast('Could not enable translated audio', 'error');
@@ -755,6 +757,19 @@
             }
             audioEnabled = false;
             updateAudioButton();
+            syncAudioSubscription();
+        }
+
+        function syncAudioSubscription() {
+            if (!socket || !socket.connected || !currentSessionId) {
+                return;
+            }
+
+            socket.emit('set_audio_subscription', {
+                session_id: currentSessionId,
+                enabled: audioEnabled,
+                preferred_language: preferredLanguage
+            });
         }
 
         function handleTtsAudio(data) {
@@ -837,7 +852,8 @@
                 socket.emit('join_session', {
                     session_id: currentSessionId,
                     password: currentSessionId === 'council' ? councilPassword.value : undefined,
-                    preferred_language: preferredLanguage
+                    preferred_language: preferredLanguage,
+                    audio_enabled: audioEnabled
                 });
             });
 
@@ -889,7 +905,8 @@
                 socket.emit('join_session', {
                     session_id: currentSessionId,
                     password: currentSessionId === 'council' ? councilPassword.value : undefined,
-                    preferred_language: preferredLanguage
+                    preferred_language: preferredLanguage,
+                    audio_enabled: audioEnabled
                 });
             });
         }

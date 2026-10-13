@@ -89,7 +89,7 @@ class Config:
     TTS_VOICE = os.getenv('TTS_VOICE', 'Maya')
     TTS_VOICES = {
         'Adrian', 'Claire', 'Daniel', 'Emma', 'Grace', 'Jack',
-        'Kenji', 'Maya', 'Mina', 'Nina', 'Noah', 'Owen'
+        'Kenji', 'Maya', 'Mina', 'Nina', 'Noah', 'Owen','Duarte','349f9a4b-585c-4648-916f-62ebf8805cf4'
     }
     TTS_SAMPLE_RATE = 24000
 
@@ -126,6 +126,9 @@ class SonioxClient:
         # Thread-safe audio queue
         self.audio_queue = queue.Queue(maxsize=1000)
         self.tts_queue = queue.Queue(maxsize=100)
+        self._audio_listeners = {}
+        self._audio_listener_generations = defaultdict(int)
+        self._audio_listener_lock = threading.Lock()
         
         # Control flags
         self.is_active = False
@@ -332,8 +335,12 @@ class SonioxClient:
             return
 
         target_language = self.language_b if original_lang == Config.LANGUAGE_A else Config.LANGUAGE_A
+        listener_count, generation = self.audio_listener_state(target_language)
+        if listener_count == 0:
+            return
+
         self._tts_utterance_id += 1
-        item = (self._tts_utterance_id, target_language, translated_text)
+        item = (self._tts_utterance_id, target_language, translated_text, generation)
         try:
             self.tts_queue.put_nowait(item)
         except queue.Full:
@@ -343,6 +350,58 @@ class SonioxClient:
                 logger.warning(f"[{self.session_id}] TTS queue full, dropping oldest utterance")
             except queue.Empty:
                 pass
+
+    @staticmethod
+    def audio_listener_room(session_id: str, target_language: str) -> str:
+        return f"{session_id}:tts:{target_language}"
+
+    def set_audio_listener(self, socket_id: str, target_language: Optional[str]):
+        """Register or remove a socket's active translated-audio subscription."""
+        if target_language not in (None, Config.LANGUAGE_A, self.language_b):
+            return False, None
+
+        with self._audio_listener_lock:
+            previous_language = self._audio_listeners.get(socket_id)
+            if previous_language == target_language:
+                return True, previous_language
+
+            previous_counts = {
+                language: sum(value == language for value in self._audio_listeners.values())
+                for language in {previous_language, target_language} - {None}
+            }
+            if previous_language:
+                self._audio_listeners.pop(socket_id, None)
+            if target_language:
+                self._audio_listeners[socket_id] = target_language
+
+            for language, previous_count in previous_counts.items():
+                current_count = sum(value == language for value in self._audio_listeners.values())
+                if (previous_count == 0) != (current_count == 0):
+                    self._audio_listener_generations[language] += 1
+
+            return True, previous_language
+
+    def remove_audio_listener(self, socket_id: str):
+        _, previous_language = self.set_audio_listener(socket_id, None)
+        return previous_language
+
+    def clear_audio_listeners(self):
+        with self._audio_listener_lock:
+            listeners = list(self._audio_listeners.items())
+            for _, language in listeners:
+                self._audio_listener_generations[language] += 1
+            self._audio_listeners.clear()
+            return listeners
+
+    def audio_listener_state(self, target_language: str):
+        with self._audio_listener_lock:
+            count = sum(language == target_language for language in self._audio_listeners.values())
+            generation = self._audio_listener_generations[target_language]
+            return count, generation
+
+    def has_current_audio_listener(self, target_language: str, generation: int) -> bool:
+        count, current_generation = self.audio_listener_state(target_language)
+        return count > 0 and current_generation == generation
 
     def _tts_worker(self):
         """Synthesize finalized translations and broadcast binary audio chunks."""
@@ -354,12 +413,6 @@ class SonioxClient:
             return
 
         tts_url = "wss://tts-rt.soniox.com/tts-websocket"
-        voice = Config.TTS_VOICE
-        if voice not in Config.TTS_VOICES:
-            logger.warning(
-                f"[{self.session_id}] Unsupported TTS_VOICE '{voice}'; falling back to Maya"
-            )
-            voice = 'Maya'
         auth_headers = {'Authorization': f'Bearer {Config.SONIOX_API_KEY}'}
 
         while not self.should_stop.is_set():
@@ -382,7 +435,17 @@ class SonioxClient:
                         if item is None:
                             return
 
-                        utterance_id, target_language, text = item
+                        utterance_id, target_language, text, generation = item
+                        if not self.has_current_audio_listener(target_language, generation):
+                            continue
+
+                        voice = Config.TTS_VOICE
+                        if voice not in Config.TTS_VOICES:
+                            logger.warning(
+                                f"[{self.session_id}] Unsupported TTS_VOICE '{voice}'; falling back to Maya"
+                            )
+                            voice = 'Maya'
+
                         stream_id = f"{self.session_id}-{utterance_id}"
                         ws.send(json.dumps({
                             "stream_id": stream_id,
@@ -413,13 +476,14 @@ class SonioxClient:
 
                             audio_b64 = response.get('audio')
                             if audio_b64:
-                                self.socketio.emit('tts_audio', {
-                                    'session_id': self.session_id,
-                                    'target_language': target_language,
-                                    'utterance_id': utterance_id,
-                                    'sample_rate': Config.TTS_SAMPLE_RATE,
-                                    'audio': base64.b64decode(audio_b64)
-                                }, room=self.session_id)
+                                if self.has_current_audio_listener(target_language, generation):
+                                    self.socketio.emit('tts_audio', {
+                                        'session_id': self.session_id,
+                                        'target_language': target_language,
+                                        'utterance_id': utterance_id,
+                                        'sample_rate': Config.TTS_SAMPLE_RATE,
+                                        'audio': base64.b64decode(audio_b64)
+                                    }, room=self.audio_listener_room(self.session_id, target_language))
 
                             if response.get('terminated'):
                                 break
@@ -1066,6 +1130,10 @@ class SessionManager:
             session = self.sessions.pop(session_id)
             
         # Outside the lock, clean up threads so we don't block /health requests for 5 seconds
+        for socket_id, language in session['soniox_client'].clear_audio_listeners():
+            room = session['soniox_client'].audio_listener_room(session_id, language)
+            self.socketio.server.leave_room(socket_id, room, namespace='/')
+
         # Stop audio capture if active
         if session['audio_capture']:
             session['audio_capture'].stop()
@@ -1293,26 +1361,47 @@ def stop_session_http(session_id):
 def config_endpoint():
     """
     GET: Return current translation language configuration.
-    POST: Update the active translation language_b for new sessions.
-    Body (POST): { "language_b": "fr" }
+    POST: Update translation language and/or the Soniox TTS voice.
+    Body (POST): { "language_b": "fr", "tts_voice": "Maya" }
     """
     if request.method == 'POST':
         data = request.get_json(silent=True) or {}
-        lang = data.get('language_b', '').strip().lower()
-        if lang not in Config.SUPPORTED_LANGUAGES:
-            return jsonify({
-                'success': False,
-                'error': f"Unsupported language '{lang}'. Supported: {Config.SUPPORTED_LANGUAGES}"
-            }), 400
-        Config.LANGUAGE_B = lang
-        logger.info(f"Language B updated to '{lang}'")
-        return jsonify({'success': True, 'language_b': Config.LANGUAGE_B})
+        if 'language_b' not in data and 'tts_voice' not in data:
+            return jsonify({'success': False, 'error': 'No configuration values provided'}), 400
+
+        if 'language_b' in data:
+            lang = data.get('language_b', '').strip().lower()
+            if lang not in Config.SUPPORTED_LANGUAGES:
+                return jsonify({
+                    'success': False,
+                    'error': f"Unsupported language '{lang}'. Supported: {Config.SUPPORTED_LANGUAGES}"
+                }), 400
+            Config.LANGUAGE_B = lang
+            logger.info(f"Language B updated to '{lang}'")
+
+        if 'tts_voice' in data:
+            voice = data.get('tts_voice')
+            if not isinstance(voice, str) or voice not in Config.TTS_VOICES:
+                return jsonify({
+                    'success': False,
+                    'error': f"Unsupported TTS voice '{voice}'. Supported: {sorted(Config.TTS_VOICES)}"
+                }), 400
+            Config.TTS_VOICE = voice
+            logger.info(f"TTS voice updated to '{voice}'")
+
+        return jsonify({
+            'success': True,
+            'language_b': Config.LANGUAGE_B,
+            'tts_voice': Config.TTS_VOICE
+        })
 
     # GET
     return jsonify({
         'language_a': Config.LANGUAGE_A,
         'language_b': Config.LANGUAGE_B,
-        'supported_languages': Config.SUPPORTED_LANGUAGES
+        'supported_languages': Config.SUPPORTED_LANGUAGES,
+        'tts_voice': Config.TTS_VOICE,
+        'supported_tts_voices': sorted(Config.TTS_VOICES)
     })
 
 @app.route('/health')
@@ -1352,6 +1441,11 @@ def handle_disconnect():
         # rooms() returns the rooms this SID was in at disconnect time.
         # Every client also has a default room equal to its own SID; skip that one.
         for room in list(socketio.server.rooms(sid, '/')):
+            if room == sid or ':tts:' in room:
+                continue
+            session = session_manager.get_session(room)
+            if session:
+                session['soniox_client'].remove_audio_listener(sid)
             if room != sid:
                 session_manager.decrement_client_count(room)
     except Exception as e:
@@ -1386,6 +1480,21 @@ def handle_join_session(data):
     session_manager.increment_client_count(session_id)
     session = session_manager.get_session(session_id)
     language_b = session.get('language_b', Config.LANGUAGE_B) if session else Config.LANGUAGE_B
+    audio_enabled = bool(data.get('audio_enabled'))
+    preferred_language = data.get('preferred_language')
+    audio_listening = False
+    if session:
+        soniox_client = session['soniox_client']
+        valid, previous_language = soniox_client.set_audio_listener(
+            request.sid,
+            preferred_language if audio_enabled else None
+        )
+        if valid:
+            if previous_language and previous_language != preferred_language:
+                leave_room(soniox_client.audio_listener_room(session_id, previous_language))
+            if audio_enabled and preferred_language in (Config.LANGUAGE_A, language_b):
+                join_room(soniox_client.audio_listener_room(session_id, preferred_language))
+                audio_listening = True
     
     logger.info(f"Client {request.sid} joined session '{session_id}'")
     
@@ -1393,7 +1502,54 @@ def handle_join_session(data):
         'success': True,
         'session_id': session_id,
         'language_b': language_b,
+        'audio_listening': audio_listening,
         'message': f"Joined session '{session_id}'"
+    })
+
+@socketio.on('set_audio_subscription')
+def handle_set_audio_subscription(data):
+    """Update a joined socket's translated-audio preference and language."""
+    session_id = data.get('session_id')
+    if not session_id or session_id not in socketio.server.rooms(request.sid, '/'):
+        emit('audio_subscription_response', {
+            'success': False,
+            'session_id': session_id,
+            'message': 'Join the session before subscribing to audio'
+        })
+        return
+
+    session = session_manager.get_session(session_id)
+    if not session:
+        emit('audio_subscription_response', {
+            'success': False,
+            'session_id': session_id,
+            'message': 'Session is not active'
+        })
+        return
+
+    soniox_client = session['soniox_client']
+    requested_language = data.get('preferred_language')
+    enabled = bool(data.get('enabled'))
+    target_language = requested_language if enabled else None
+    valid, previous_language = soniox_client.set_audio_listener(request.sid, target_language)
+    if not valid:
+        emit('audio_subscription_response', {
+            'success': False,
+            'session_id': session_id,
+            'message': 'Unsupported audio language'
+        })
+        return
+
+    if previous_language and previous_language != target_language:
+        leave_room(soniox_client.audio_listener_room(session_id, previous_language))
+    if target_language:
+        join_room(soniox_client.audio_listener_room(session_id, target_language))
+
+    emit('audio_subscription_response', {
+        'success': True,
+        'session_id': session_id,
+        'enabled': bool(target_language),
+        'target_language': target_language
     })
 
 @socketio.on('leave_session')
@@ -1403,6 +1559,12 @@ def handle_leave_session(data):
     Data: { "session_id": "main" }
     """
     session_id = data.get('session_id', 'main')
+
+    session = session_manager.get_session(session_id)
+    if session:
+        previous_language = session['soniox_client'].remove_audio_listener(request.sid)
+        if previous_language:
+            leave_room(session['soniox_client'].audio_listener_room(session_id, previous_language))
     
     leave_room(session_id)
     session_manager.decrement_client_count(session_id)

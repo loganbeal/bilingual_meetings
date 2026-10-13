@@ -334,6 +334,13 @@
                     <option value="nl">🇳🇱 Dutch</option>
                 </select>
                 <span id="language-b-status" style="font-size: 0.9rem; opacity: 0.8;">Active for new sessions</span>
+                <label for="tts-voice-select" style="font-size: 1rem; font-weight: 600;">TTS Voice:</label>
+                <select id="tts-voice-select"
+                    style="padding: 10px 18px; font-size: 1rem; border-radius: 8px; border: none; cursor: pointer; min-width: 160px;"
+                    onchange="updateTtsVoice(this.value)">
+                    <option value="">Loading voices...</option>
+                </select>
+                <span id="tts-voice-status" style="font-size: 0.9rem; opacity: 0.8;">Used for translated audio</span>
             </div>
         </div>
 
@@ -510,6 +517,52 @@
             }
         }
 
+        async function updateTtsVoice(voice) {
+            const statusEl = document.getElementById('tts-voice-status');
+            statusEl.textContent = 'Saving...';
+            try {
+                const response = await fetch('/api/config', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ tts_voice: voice })
+                });
+                const result = await response.json();
+                if (response.ok && result.success) {
+                    statusEl.textContent = 'Saved — used for the next translated audio';
+                    setTimeout(() => statusEl.textContent = 'Used for translated audio', 3000);
+                } else {
+                    statusEl.textContent = 'Error: ' + (result.error || 'Unknown');
+                }
+            } catch (error) {
+                statusEl.textContent = 'Error saving';
+            }
+        }
+
+        async function loadTtsVoices() {
+            const select = document.getElementById('tts-voice-select');
+            try {
+                const response = await fetch('/api/config');
+                const config = await response.json();
+                if (!response.ok || !Array.isArray(config.supported_tts_voices)) {
+                    throw new Error('Voice list unavailable');
+                }
+
+                select.replaceChildren();
+                config.supported_tts_voices.forEach(voice => {
+                    const option = document.createElement('option');
+                    option.value = voice;
+                    option.textContent = voice;
+                    select.appendChild(option);
+                });
+                select.value = config.tts_voice;
+            } catch (error) {
+                console.error('Error loading TTS voices:', error);
+                select.replaceChildren(new Option('Unavailable', ''));
+                select.disabled = true;
+                document.getElementById('tts-voice-status').textContent = 'Could not load voices';
+            }
+        }
+
         // Build the Audio Streamer link pointing to the HTTPS port (5443)
         // so microphone access works on all devices without affecting other pages.
         const streamerLink = document.getElementById('streamer-link');
@@ -523,6 +576,7 @@
         document.getElementById('server-url').textContent = serverUrl;
 
         // Check status on load and periodically
+        loadTtsVoices();
         checkSystemStatus();
         setInterval(checkSystemStatus, 5000);
     </script>
