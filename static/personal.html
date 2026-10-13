@@ -351,19 +351,50 @@
             position: fixed;
             bottom: 20px;
             left: 20px;
-            padding: 12px 18px;
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            min-height: 52px;
+            padding: 0 20px;
             border: none;
-            border-radius: 10px;
-            background: #4CAF50;
+            border-radius: 999px;
+            background: rgba(35, 40, 56, 0.94);
             color: white;
             font-weight: 600;
+            font-size: 0.95rem;
             cursor: pointer;
-            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+            box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3);
+            backdrop-filter: blur(12px);
+            transition: transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
             z-index: 1000;
         }
 
+        .audio-btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 9px 28px rgba(0, 0, 0, 0.35);
+        }
+
+        .audio-btn:focus-visible {
+            outline: 3px solid white;
+            outline-offset: 3px;
+        }
+
+        .audio-btn-icon {
+            font-size: 1.15rem;
+            line-height: 1;
+        }
+
         .audio-btn.enabled {
-            background: #555;
+            background: linear-gradient(135deg, #2e9d68 0%, #24784f 100%);
+        }
+
+        @media (max-width: 480px) {
+            .audio-btn {
+                bottom: 14px;
+                left: 14px;
+                min-height: 48px;
+                padding: 0 16px;
+            }
         }
 
         /* Message Toast */
@@ -508,11 +539,11 @@
             <div class="input-group">
                 <label>Preferred Language:</label>
                 <div class="language-selector">
-                    <div class="language-option selected" data-lang="en">
-                        🇺🇸 English
+                    <div class="language-option selected" data-language-role="primary">
+                        English
                     </div>
-                    <div class="language-option" data-lang="es">
-                        🇪🇸 Español
+                    <div class="language-option" data-language-role="secondary">
+                        Spanish
                     </div>
                 </div>
             </div>
@@ -545,7 +576,10 @@
         </div>
 
         <button class="settings-btn" onclick="openSettings()">⚙️</button>
-        <button class="audio-btn" id="audio-btn" onclick="enableAudio()">Enable translated audio</button>
+        <button class="audio-btn" id="audio-btn" type="button" aria-pressed="false" onclick="toggleAudio()">
+            <span class="audio-btn-icon" id="audio-btn-icon" aria-hidden="true">🔇</span>
+            <span id="audio-btn-label">Enable translated audio</span>
+        </button>
     </div>
 
     <!-- Settings Modal -->
@@ -559,11 +593,11 @@
                 <div class="input-group">
                     <label>Change Language:</label>
                     <div class="language-selector">
-                        <div class="language-option" data-lang="en" onclick="changeLanguage('en')">
-                            🇺🇸 English
+                        <div class="language-option" data-language-role="primary">
+                            English
                         </div>
-                        <div class="language-option" data-lang="es" onclick="changeLanguage('es')">
-                            🇪🇸 Español
+                        <div class="language-option" data-language-role="secondary">
+                            Spanish
                         </div>
                     </div>
                 </div>
@@ -579,6 +613,8 @@
         let socket = null;
         let currentSessionId = null;
         let preferredLanguage = 'en';
+        let preferredLanguageRole = 'primary';
+        let secondaryLanguage = 'es';
         let isConnected = false;
         let audioContext = null;
         let audioProcessor = null;
@@ -607,6 +643,40 @@
         const translationContainer = document.getElementById('translation-container');
         const settingsModal = document.getElementById('settings-modal');
         const audioButton = document.getElementById('audio-btn');
+        const audioButtonIcon = document.getElementById('audio-btn-icon');
+        const audioButtonLabel = document.getElementById('audio-btn-label');
+        const LANGUAGE_NAMES = {
+            zh: 'Chinese',
+            en: 'English',
+            fr: 'French',
+            it: 'Italian',
+            ko: 'Korean',
+            pt: 'Portuguese',
+            es: 'Spanish',
+            vi: 'Vietnamese',
+            nl: 'Dutch'
+        };
+
+        function getLanguageName(language) {
+            return LANGUAGE_NAMES[language] || language.toUpperCase();
+        }
+
+        function updateSecondaryLanguage(language) {
+            secondaryLanguage = language;
+            document.querySelectorAll('[data-language-role="secondary"]').forEach(option => {
+                option.textContent = getLanguageName(language);
+            });
+            setPreferredLanguage(preferredLanguageRole);
+        }
+
+        function setPreferredLanguage(role) {
+            preferredLanguageRole = role;
+            preferredLanguage = role === 'secondary' ? secondaryLanguage : 'en';
+            languageOptions.forEach(option => {
+                option.classList.toggle('selected', option.dataset.languageRole === role);
+            });
+            languageNameBadge.textContent = getLanguageName(preferredLanguage);
+        }
 
         // ====================================================================
         // Session Selection
@@ -624,30 +694,47 @@
         // Language selection
         languageOptions.forEach(option => {
             option.addEventListener('click', () => {
-                languageOptions.forEach(opt => opt.classList.remove('selected'));
-                option.classList.add('selected');
-                preferredLanguage = option.dataset.lang;
+                setPreferredLanguage(option.dataset.languageRole);
                 clearAudioBuffer();
+                if (displayScreen.classList.contains('active')) {
+                    showToast(`Language changed to ${getLanguageName(preferredLanguage)}`, 'success');
+                }
             });
         });
 
-        function enableAudio() {
-            if (!audioContext) {
-                audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
-                audioProcessor = audioContext.createScriptProcessor(4096, 1, 1);
-                audioProcessor.onaudioprocess = (event) => {
-                    const output = event.outputBuffer.getChannelData(0);
-                    for (let index = 0; index < output.length; index++) {
-                        output[index] = audioBuffer.length ? audioBuffer.shift() : 0;
-                    }
-                };
-                audioProcessor.connect(audioContext.destination);
+        async function toggleAudio() {
+            if (audioEnabled) {
+                stopAudio();
+                return;
             }
 
-            audioContext.resume();
-            audioEnabled = true;
-            audioButton.textContent = 'Translated audio enabled';
-            audioButton.classList.add('enabled');
+            try {
+                if (!audioContext) {
+                    audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 24000 });
+                    audioProcessor = audioContext.createScriptProcessor(4096, 1, 1);
+                    audioProcessor.onaudioprocess = (event) => {
+                        const output = event.outputBuffer.getChannelData(0);
+                        for (let index = 0; index < output.length; index++) {
+                            output[index] = audioBuffer.length ? audioBuffer.shift() : 0;
+                        }
+                    };
+                    audioProcessor.connect(audioContext.destination);
+                }
+
+                await audioContext.resume();
+                audioEnabled = true;
+                updateAudioButton();
+            } catch (error) {
+                console.error('Error enabling translated audio:', error);
+                showToast('Could not enable translated audio', 'error');
+            }
+        }
+
+        function updateAudioButton() {
+            audioButton.setAttribute('aria-pressed', String(audioEnabled));
+            audioButton.classList.toggle('enabled', audioEnabled);
+            audioButtonIcon.textContent = audioEnabled ? '🔊' : '🔇';
+            audioButtonLabel.textContent = audioEnabled ? 'Turn translated audio off' : 'Enable translated audio';
         }
 
         function clearAudioBuffer() {
@@ -661,12 +748,13 @@
                 audioProcessor = null;
             }
             if (audioContext) {
-                audioContext.close();
+                audioContext.close().catch(error => {
+                    console.error('Error closing audio context:', error);
+                });
                 audioContext = null;
             }
             audioEnabled = false;
-            audioButton.textContent = 'Enable translated audio';
-            audioButton.classList.remove('enabled');
+            updateAudioButton();
         }
 
         function handleTtsAudio(data) {
@@ -703,7 +791,7 @@
 
             currentSessionId = sessionId;
             sessionNameBadge.textContent = formatSessionName(sessionId);
-            languageNameBadge.textContent = preferredLanguage === 'en' ? 'English' : 'Español';
+            languageNameBadge.textContent = getLanguageName(preferredLanguage);
 
             // Hide selection, show display
             sessionSelection.style.display = 'none';
@@ -757,6 +845,9 @@
             socket.on('join_response', (data) => {
                 console.log('Join response:', data);
                 if (data.success) {
+                    if (data.language_b) {
+                        updateSecondaryLanguage(data.language_b);
+                    }
                     showToast(`Joined: ${currentSessionId}`, 'success');
                     updateStatus('Active', true);
                 } else {
@@ -956,7 +1047,7 @@
             const modalLangOptions = settingsModal.querySelectorAll('.language-option');
             modalLangOptions.forEach(opt => {
                 opt.classList.remove('selected');
-                if (opt.dataset.lang === preferredLanguage) {
+                if (opt.dataset.languageRole === preferredLanguageRole) {
                     opt.classList.add('selected');
                 }
             });
@@ -964,22 +1055,6 @@
 
         function closeSettings() {
             settingsModal.classList.remove('show');
-        }
-
-        function changeLanguage(lang) {
-            preferredLanguage = lang;
-            languageNameBadge.textContent = lang === 'en' ? 'English' : 'Español';
-
-            // Update modal selection
-            const modalLangOptions = settingsModal.querySelectorAll('.language-option');
-            modalLangOptions.forEach(opt => {
-                opt.classList.remove('selected');
-                if (opt.dataset.lang === lang) {
-                    opt.classList.add('selected');
-                }
-            });
-
-            showToast(`Language changed to ${lang === 'en' ? 'English' : 'Español'}`, 'success');
         }
 
         function disconnectSession() {
@@ -1028,6 +1103,19 @@
         // Initialize
         // ====================================================================
         console.log('Personal Device Client initialized');
+        fetch('/api/config')
+            .then(response => {
+                if (!response.ok) {
+                    throw new Error(`Language configuration request failed: ${response.status}`);
+                }
+                return response.json();
+            })
+            .then(config => {
+                if (config.language_b) {
+                    updateSecondaryLanguage(config.language_b);
+                }
+            })
+            .catch(error => console.error('Error loading language configuration:', error));
 
         // Close modal on outside click
         settingsModal.addEventListener('click', (e) => {

@@ -76,7 +76,7 @@ class Config:
     # Session Configuration
     MAX_SESSIONS = 10
     DEFAULT_SESSION_DURATION = 90  # minutes
-    MAX_SESSION_HOURS = 5         # Auto-stop sessions older than this (prevents runaway memory)
+    MAX_SESSION_HOURS = 8          # Auto-stop sessions older than this (prevents runaway memory)
     COUNCIL_PASSWORD = os.getenv('COUNCIL_PASSWORD', '')
 
     # Translation Language Configuration
@@ -87,6 +87,10 @@ class Config:
     # Soniox Text-to-Speech configuration
     TTS_ENABLED = os.getenv('TTS_ENABLED', 'true').lower() == 'true'
     TTS_VOICE = os.getenv('TTS_VOICE', 'Maya')
+    TTS_VOICES = {
+        'Adrian', 'Claire', 'Daniel', 'Emma', 'Grace', 'Jack',
+        'Kenji', 'Maya', 'Mina', 'Nina', 'Noah', 'Owen'
+    }
     TTS_SAMPLE_RATE = 24000
 
     # Supported translation languages (Soniox 2-letter codes)
@@ -324,10 +328,9 @@ class SonioxClient:
 
     def _queue_tts(self, original_lang: str, translated_text: str):
         """Queue one finalized translated utterance for personal-device audio."""
-        if not translated_text:
+        if not translated_text or original_lang not in (Config.LANGUAGE_A, self.language_b):
             return
 
-        # Personal devices only need TTS in the target translated language
         target_language = self.language_b if original_lang == Config.LANGUAGE_A else Config.LANGUAGE_A
         self._tts_utterance_id += 1
         item = (self._tts_utterance_id, target_language, translated_text)
@@ -342,7 +345,7 @@ class SonioxClient:
                 pass
 
     def _tts_worker(self):
-        """Synthesize finalized translations and broadcast binary audio chunks to personal devices."""
+        """Synthesize finalized translations and broadcast binary audio chunks."""
         try:
             from websockets.sync.client import connect
             from websockets.exceptions import ConnectionClosed
@@ -351,41 +354,40 @@ class SonioxClient:
             return
 
         tts_url = "wss://tts-rt.soniox.com/tts-websocket"
-        ws = None
+        voice = Config.TTS_VOICE
+        if voice not in Config.TTS_VOICES:
+            logger.warning(
+                f"[{self.session_id}] Unsupported TTS_VOICE '{voice}'; falling back to Maya"
+            )
+            voice = 'Maya'
+        auth_headers = {'Authorization': f'Bearer {Config.SONIOX_API_KEY}'}
 
         while not self.should_stop.is_set():
             try:
-                if ws is None or getattr(ws, 'closed', False):
-                    ws = connect(tts_url, open_timeout=10, close_timeout=5)
-                    logger.info(f"[{self.session_id}] Connected to Soniox TTS WebSocket")
-
-                try:
-                    # Timeout after 15s to send keepalive ping if queue is idle
-                    item = self.tts_queue.get(timeout=15.0)
-                except queue.Empty:
-                    if ws and not getattr(ws, 'closed', False):
+                with connect(
+                    tts_url,
+                    additional_headers=auth_headers,
+                    open_timeout=10,
+                    close_timeout=5
+                ) as ws:
+                    last_keepalive = time.monotonic()
+                    while not self.should_stop.is_set():
                         try:
-                            ws.send(json.dumps({"keep_alive": True}))
-                        except Exception:
-                            ws = None
-                    continue
+                            item = self.tts_queue.get(timeout=0.5)
+                        except queue.Empty:
+                            if time.monotonic() - last_keepalive >= 20:
+                                ws.send(json.dumps({'keep_alive': True}))
+                                last_keepalive = time.monotonic()
+                            continue
+                        if item is None:
+                            return
 
-                if item is None:
-                    return
-
-                utterance_id, target_language, text = item
-                stream_id = f"{self.session_id}-{utterance_id}"
-
-                # Send configuration and text with retry on stale connection
-                for attempt in range(2):
-                    try:
-                        if ws is None or getattr(ws, 'closed', False):
-                            ws = connect(tts_url, open_timeout=10, close_timeout=5)
+                        utterance_id, target_language, text = item
+                        stream_id = f"{self.session_id}-{utterance_id}"
                         ws.send(json.dumps({
-                            "api_key": Config.SONIOX_API_KEY,
                             "stream_id": stream_id,
-                            "model": "tts-rt-v1",
-                            "voice": Config.TTS_VOICE,
+                            "model": "tts-rt-v2",
+                            "voice": voice,
                             "language": target_language,
                             "audio_format": "pcm_s16le",
                             "sample_rate": Config.TTS_SAMPLE_RATE
@@ -393,53 +395,54 @@ class SonioxClient:
                         ws.send(json.dumps({
                             "stream_id": stream_id,
                             "text": text,
+                            "text_end": False
+                        }))
+                        ws.send(json.dumps({
+                            "stream_id": stream_id,
+                            "text": "",
                             "text_end": True
                         }))
-                        break
-                    except (ConnectionClosed, Exception) as send_err:
-                        logger.warning(f"[{self.session_id}] TTS send attempt {attempt + 1} failed: {send_err}")
-                        ws = None
-                        if attempt == 1:
-                            raise
 
-                while not self.should_stop.is_set() and ws and not getattr(ws, 'closed', False):
-                    response = json.loads(ws.recv())
-                    if response.get('error_code') is not None:
-                        logger.error(
-                            f"[{self.session_id}] TTS {response['error_code']}: {response.get('error_message', 'Unknown error')}"
-                        )
-                        break
+                        while not self.should_stop.is_set():
+                            response = json.loads(ws.recv())
+                            if response.get('error_code') is not None:
+                                self._broadcast_error(
+                                    f"TTS {response['error_code']}: {response.get('error_message', 'Unknown error')}"
+                                )
+                                break
 
-                    audio_b64 = response.get('audio')
-                    if audio_b64:
-                        self.socketio.emit('tts_audio', {
-                            'session_id': self.session_id,
-                            'target_language': target_language,
-                            'utterance_id': utterance_id,
-                            'sample_rate': Config.TTS_SAMPLE_RATE,
-                            'audio': base64.b64decode(audio_b64)
-                        }, room=self.session_id)
+                            audio_b64 = response.get('audio')
+                            if audio_b64:
+                                self.socketio.emit('tts_audio', {
+                                    'session_id': self.session_id,
+                                    'target_language': target_language,
+                                    'utterance_id': utterance_id,
+                                    'sample_rate': Config.TTS_SAMPLE_RATE,
+                                    'audio': base64.b64decode(audio_b64)
+                                }, room=self.session_id)
 
-                    if response.get('terminated'):
-                        break
-
+                            if response.get('terminated'):
+                                break
             except ConnectionClosed:
                 if not self.should_stop.is_set():
-                    logger.warning(f"[{self.session_id}] TTS connection closed; will reconnect")
-                    ws = None
-                    time.sleep(1)
+                    logger.warning(f"[{self.session_id}] TTS connection closed; reconnecting")
             except Exception as e:
                 if not self.should_stop.is_set():
                     logger.error(f"[{self.session_id}] TTS worker error: {e}", exc_info=True)
-                    ws = None
                     time.sleep(2)
 
-        if ws and not getattr(ws, 'closed', False):
-            try:
-                ws.close()
-            except Exception:
-                pass
-
+    def _broadcast_source_audio(self, audio_chunk: bytes):
+        """Broadcast source audio metadata for future client playback consumers."""
+        if not audio_chunk:
+            return
+        try:
+            self.socketio.emit('source_audio', {
+                'session_id': self.session_id,
+                'sample_rate': Config.AUDIO_RATE,
+                'audio': audio_chunk
+            }, room=self.session_id)
+        except Exception as e:
+            logger.error(f"[{self.session_id}] Error broadcasting source audio: {e}")
     
     def _soniox_worker(self):
         """
@@ -471,15 +474,11 @@ class SonioxClient:
                 # Two-way translation: English <-> Spanish
                 config = {
                     "api_key": Config.SONIOX_API_KEY,
-                    "model": "stt-rt-v4",
+                    "model": "stt-rt-v5",
                     
                     # Enable language identification and hints
                     "language_hints": [Config.LANGUAGE_A, self.language_b],
                     "enable_language_identification": True,
-                    
-                    # Enable endpoint detection for natural pause finalization
-                    "enable_endpoint_detection": True,
-                    "max_endpoint_delay_ms": 500,
                     
                     # Two-way translation between English and the configured language
                     "translation": {
@@ -951,6 +950,7 @@ class AudioCapture:
         
         if self.is_active and in_data:
             self.soniox_client.add_audio(in_data)
+            self.soniox_client._broadcast_source_audio(in_data)
         
         return (None, pyaudio.paContinue)
     
@@ -1384,12 +1384,15 @@ def handle_join_session(data):
     # Join the session room
     join_room(session_id)
     session_manager.increment_client_count(session_id)
+    session = session_manager.get_session(session_id)
+    language_b = session.get('language_b', Config.LANGUAGE_B) if session else Config.LANGUAGE_B
     
     logger.info(f"Client {request.sid} joined session '{session_id}'")
     
     emit('join_response', {
         'success': True,
         'session_id': session_id,
+        'language_b': language_b,
         'message': f"Joined session '{session_id}'"
     })
 
@@ -1493,6 +1496,7 @@ def handle_stream_audio(data):
     
     # Feed audio to Soniox client
     session['soniox_client'].add_audio(audio_bytes)
+    session['soniox_client']._broadcast_source_audio(audio_bytes)
 
 
 # ============================================================================

@@ -380,11 +380,11 @@
                 </div>
             </div>
 
-            <!-- Spanish Column -->
+            <!-- Secondary Language Column -->
             <div class="language-column" id="spanish-column">
-                <div class="language-header">🇪🇸 Español</div>
+                <div class="language-header" id="secondary-language-name">Spanish</div>
                 <div class="text-display" id="spanish-display">
-                    <div class="text-item interim">Esperando traducción...</div>
+                    <div class="text-item interim">Waiting for translation...</div>
                 </div>
             </div>
         </div>
@@ -426,6 +426,22 @@
         const spanishColumn = document.getElementById('spanish-column');
         const englishDisplay = document.getElementById('english-display');
         const spanishDisplay = document.getElementById('spanish-display');
+        const secondaryLanguageName = document.getElementById('secondary-language-name');
+        const LANGUAGE_NAMES = {
+            zh: 'Chinese',
+            en: 'English',
+            fr: 'French',
+            it: 'Italian',
+            ko: 'Korean',
+            pt: 'Portuguese',
+            es: 'Spanish',
+            vi: 'Vietnamese',
+            nl: 'Dutch'
+        };
+
+        function updateSecondaryLanguage(language) {
+            secondaryLanguageName.textContent = LANGUAGE_NAMES[language] || language.toUpperCase();
+        }
 
         // ====================================================================
         // Session Selection
@@ -511,6 +527,9 @@
             socket.on('join_response', (data) => {
                 console.log('Join response:', data);
                 if (data.success) {
+                    if (data.language_b) {
+                        updateSecondaryLanguage(data.language_b);
+                    }
                     showMessage(`Joined session: ${currentSessionId}`, 'success');
                     updateStatus('Active', true);
                 } else {

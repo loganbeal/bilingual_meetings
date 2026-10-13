@@ -132,6 +132,10 @@ TTS_ENABLED=true
 TTS_VOICE=Maya
 ```
 
+`TTS_VOICE` must be one of Soniox's supported voices: Adrian, Claire, Daniel,
+Emma, Grace, Jack, Kenji, Maya, Mina, Nina, Noah, or Owen. An unsupported value
+falls back to Maya and is logged by the server.
+
 ### Getting a Soniox API Key
 
 1. Visit [https://soniox.com](https://soniox.com)
