@@ -178,7 +178,7 @@
 
         .language-column {
             background: rgba(255, 255, 255, 0.1);
-            max-height: 85vh;
+            max-height: 95vh;
             border-radius: 15px;
             padding: 15px;
             display: flex;
@@ -213,9 +213,9 @@
         }
 
         .text-item {
-            font-size: 2.5rem;
+            font-size: 4rem;
             line-height: 1.15;
-            animation: translateUp 0.3s ease-out;
+            animation: translateUp 0.2s ease-out;
             transform-origin: bottom;
             transition: opacity 0.3s ease-in;
         }
@@ -651,7 +651,7 @@
             // content changes (interim text, history pruning) never cause position jumps.
             if (!displayElement._scrollLoopActive) {
                 displayElement._scrollLoopActive = true;
-                const SCROLL_SPEED = 30; // pixels per second — slow & readable
+                const SCROLL_SPEED = 45; // pixels per second — slow & readable
                 const CATCHUP_THRESHOLD = 200; // px: only accelerate if very far behind
                 let lastTimestamp = null;
                 (function scrollLoop(timestamp) {
