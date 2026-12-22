@@ -1563,8 +1563,133 @@ class SessionManager:
                 'total_connected_devices': len(all_client_ids),
             }
     
+    STREAMER_TAKEOVER_GRACE_SECONDS = 20.0
+
+    def _broadcast_sessions_updated(self):
+        """Notify connected clients (e.g. open /streamer pages) that session states changed."""
+        try:
+            self.socketio.emit('sessions_updated', {
+                'sessions': self.get_all_sessions()
+            })
+        except Exception as e:
+            logger.error(f"Error broadcasting sessions_updated: {e}")
+
+    def _refresh_streamer_state_locked(self, session: Dict[str, Any]):
+        """Update streamer_connected if the owning socket is no longer live. Caller must hold self.lock."""
+        if session.get('use_local_audio'):
+            return
+        streamer_sid = session.get('streamer_sid')
+        if session.get('streamer_connected') and streamer_sid:
+            if not self._is_sid_connected(streamer_sid):
+                session['streamer_connected'] = False
+                if session.get('streamer_disconnected_at') is None:
+                    session['streamer_disconnected_at'] = time.monotonic()
+
+    def _serialize_session_locked(self, session: Dict[str, Any],
+                                  requester_streamer_id: Optional[str] = None) -> Dict[str, Any]:
+        """Serialize one session safely (never exposing raw streamer_id). Caller must hold self.lock."""
+        self._refresh_streamer_state_locked(session)
+        sid = session['session_id']
+        owner_id = session.get('streamer_id')
+        has_streamer = bool(owner_id)
+        streamer_connected = bool(session.get('streamer_connected'))
+        owned_by_me = bool(
+            requester_streamer_id and owner_id and owner_id == requester_streamer_id
+        )
+        can_takeover = False
+        takeover_wait_seconds = 0
+
+        if not session['use_local_audio']:
+            if not has_streamer:
+                can_takeover = True
+            elif not streamer_connected:
+                disconnected_at = session.get('streamer_disconnected_at')
+                elapsed = (time.monotonic() - disconnected_at) if disconnected_at is not None else self.STREAMER_TAKEOVER_GRACE_SECONDS
+                remaining = max(0.0, self.STREAMER_TAKEOVER_GRACE_SECONDS - elapsed)
+                can_takeover = remaining <= 0.0
+                takeover_wait_seconds = int(remaining + 0.999) if remaining > 0.0 else 0
+
+        return {
+            'session_id': sid,
+            'use_local_audio': session['use_local_audio'],
+            'testing_mode': session['testing_mode'],
+            'language_b': session.get('language_b', Config.LANGUAGE_B),
+            'created_at': session['created_at'].isoformat(),
+            'client_count': len(set(self.room_clients.get(sid, {}).values())),
+            'has_streamer': has_streamer,
+            'streamer_connected': streamer_connected,
+            'owned_by_me': owned_by_me,
+            'can_takeover': can_takeover,
+            'takeover_wait_seconds': takeover_wait_seconds,
+        }
+
+    def _create_session_locked(self, session_id: str, use_local_audio: bool,
+                               testing_mode: bool, language_b: str,
+                               streamer_id: Optional[str] = None,
+                               streamer_sid: Optional[str] = None) -> bool:
+        """Create and register a session while holding self.lock."""
+        if session_id in self.sessions:
+            logger.warning(f"Session '{session_id}' already exists")
+            return False
+
+        if len(self.sessions) >= Config.MAX_SESSIONS:
+            logger.error(f"Maximum sessions ({Config.MAX_SESSIONS}) reached")
+            return False
+
+        try:
+            soniox_client = SonioxClient(
+                session_id=session_id,
+                socketio_instance=self.socketio,
+                testing_mode=testing_mode,
+                language_b=language_b
+            )
+            soniox_client.start()
+
+            normalized_streamer_id = (
+                streamer_id.strip() if isinstance(streamer_id, str) and streamer_id.strip() else None
+            )
+            if use_local_audio:
+                normalized_streamer_id = None
+                streamer_sid = None
+
+            session = {
+                'session_id': session_id,
+                'soniox_client': soniox_client,
+                'audio_capture': None,
+                'use_local_audio': use_local_audio,
+                'testing_mode': testing_mode,
+                'language_b': language_b,
+                'created_at': datetime.now(),
+                'streamer_id': normalized_streamer_id,
+                'streamer_sid': streamer_sid,
+                'streamer_connected': bool(streamer_sid),
+                'streamer_disconnected_at': None,
+                'last_audio_at': None,
+            }
+
+            if use_local_audio and not testing_mode:
+                audio_capture = AudioCapture(soniox_client)
+                if not audio_capture.start():
+                    logger.error(f"Audio capture failed for session '{session_id}'. Aborting creation.")
+                    soniox_client.stop()
+                    return False
+                session['audio_capture'] = audio_capture
+                soniox_client.audio_capture = audio_capture
+
+            self.sessions[session_id] = session
+            logger.info(
+                f"Session '{session_id}' created "
+                f"(local_audio={use_local_audio}, testing={testing_mode}, has_streamer={bool(normalized_streamer_id)})"
+            )
+            return True
+        except Exception as e:
+            logger.error(f"Failed to create session '{session_id}': {e}", exc_info=True)
+            return False
+
     def create_session(self, session_id: str, use_local_audio: bool = False,
-                      testing_mode: bool = False, language_b: Optional[str] = None) -> bool:
+                      testing_mode: bool = False, language_b: Optional[str] = None,
+                      streamer_id: Optional[str] = None,
+                      streamer_sid: Optional[str] = None) -> bool:
         """
         Create a new translation session.
         
@@ -1573,6 +1698,8 @@ class SessionManager:
             use_local_audio: If True, capture from local microphone
             testing_mode: If True, use dummy translations
             language_b: Translation language (defaults to Config.LANGUAGE_B)
+            streamer_id: Persistent browser streamer identifier (for ownership locking)
+            streamer_sid: Socket.IO SID of the owning browser streamer
             
         Returns:
             True if session created successfully, False otherwise
@@ -1581,51 +1708,17 @@ class SessionManager:
             language_b = Config.LANGUAGE_B
 
         with self.lock:
-            if session_id in self.sessions:
-                logger.warning(f"Session '{session_id}' already exists")
-                return False
-            
-            if len(self.sessions) >= Config.MAX_SESSIONS:
-                logger.error(f"Maximum sessions ({Config.MAX_SESSIONS}) reached")
-                return False
-            
-            try:
-                # Create Soniox client
-                soniox_client = SonioxClient(
-                    session_id=session_id,
-                    socketio_instance=self.socketio,
-                    testing_mode=testing_mode,
-                    language_b=language_b
-                )
-                soniox_client.start()
-                
-                # Create session object
-                session = {
-                    'session_id': session_id,
-                    'soniox_client': soniox_client,
-                    'audio_capture': None,
-                    'use_local_audio': use_local_audio,
-                    'testing_mode': testing_mode,
-                    'language_b': language_b,
-                    'created_at': datetime.now(),
-                }
-                
-                # Setup local audio capture if requested
-                if use_local_audio and not testing_mode:
-                    audio_capture = AudioCapture(soniox_client)
-                    if not audio_capture.start():
-                        logger.error(f"Audio capture failed for session '{session_id}'. Aborting creation.")
-                        soniox_client.stop()
-                        return False
-                    session['audio_capture'] = audio_capture
-                    soniox_client.audio_capture = audio_capture
-                
-                self.sessions[session_id] = session
-                logger.info(f"Session '{session_id}' created (local_audio={use_local_audio}, testing={testing_mode})")
-                
-            except Exception as e:
-                logger.error(f"Failed to create session '{session_id}': {e}", exc_info=True)
-                return False
+            created = self._create_session_locked(
+                session_id=session_id,
+                use_local_audio=use_local_audio,
+                testing_mode=testing_mode,
+                language_b=language_b,
+                streamer_id=streamer_id,
+                streamer_sid=streamer_sid,
+            )
+
+        if not created:
+            return False
 
         # Notify any clients already waiting in this room so they can sync language/audio state
         try:
@@ -1636,7 +1729,245 @@ class SessionManager:
         except Exception as e:
             logger.error(f"Error broadcasting session_started: {e}")
 
+        self._broadcast_sessions_updated()
         return True
+
+    def start_or_claim_streamer_session(self, session_id: str, streamer_id: Optional[str],
+                                        streamer_sid: str, use_local_audio: bool = False,
+                                        testing_mode: bool = False,
+                                        language_b: Optional[str] = None,
+                                        takeover: bool = False) -> Dict[str, Any]:
+        """
+        Atomically create a new browser-streamed session, resume the caller's own session,
+        or take over an abandoned session whose previous streamer disconnected past the grace window.
+        """
+        if language_b is None:
+            language_b = Config.LANGUAGE_B
+        effective_streamer_id = (
+            streamer_id.strip() if isinstance(streamer_id, str) and streamer_id.strip() else streamer_sid
+        )
+
+        notify_started = False
+        notify_superseded_sid = None
+        result: Dict[str, Any]
+
+        with self.lock:
+            existing = self.sessions.get(session_id)
+            if existing is None:
+                created = self._create_session_locked(
+                    session_id=session_id,
+                    use_local_audio=use_local_audio,
+                    testing_mode=testing_mode,
+                    language_b=language_b,
+                    streamer_id=effective_streamer_id,
+                    streamer_sid=streamer_sid,
+                )
+                if not created:
+                    return {
+                        'success': False,
+                        'session_id': session_id,
+                        'reason': 'create_failed',
+                        'message': f"Could not create session '{session_id}'."
+                    }
+                notify_started = True
+                result = {
+                    'success': True,
+                    'session_id': session_id,
+                    'action': 'created',
+                    'message': f"Session '{session_id}' created"
+                }
+            else:
+                self._refresh_streamer_state_locked(existing)
+                owner_id = existing.get('streamer_id')
+                if not existing['use_local_audio'] and owner_id and owner_id == effective_streamer_id:
+                    existing['streamer_sid'] = streamer_sid
+                    existing['streamer_connected'] = True
+                    existing['streamer_disconnected_at'] = None
+                    result = {
+                        'success': True,
+                        'session_id': session_id,
+                        'action': 'resumed',
+                        'message': f"Resumed your active session '{session_id}'"
+                    }
+                elif existing['use_local_audio']:
+                    return {
+                        'success': False,
+                        'session_id': session_id,
+                        'reason': 'local_audio_active',
+                        'message': f"Session '{session_id}' is already active using the server microphone. Stop it from the home page first."
+                    }
+                elif owner_id and existing.get('streamer_connected'):
+                    return {
+                        'success': False,
+                        'session_id': session_id,
+                        'reason': 'already_active',
+                        'message': f"Session '{session_id}' is already active on another device. Stop the existing session before starting a new one."
+                    }
+                else:
+                    # Existing browser-streamed session whose owner disconnected (or unassigned HTTP session)
+                    if owner_id:
+                        disconnected_at = existing.get('streamer_disconnected_at')
+                        elapsed = (time.monotonic() - disconnected_at) if disconnected_at is not None else self.STREAMER_TAKEOVER_GRACE_SECONDS
+                        remaining = max(0.0, self.STREAMER_TAKEOVER_GRACE_SECONDS - elapsed)
+                        if remaining > 0.0:
+                            wait_s = int(remaining + 0.999)
+                            return {
+                                'success': False,
+                                'session_id': session_id,
+                                'reason': 'streamer_reconnecting',
+                                'takeover_wait_seconds': wait_s,
+                                'message': f"The current streamer for '{session_id}' just disconnected and may be reconnecting. Wait {wait_s}s to take over."
+                            }
+                    if not takeover:
+                        return {
+                            'success': False,
+                            'session_id': session_id,
+                            'reason': 'takeover_available',
+                            'can_takeover': True,
+                            'message': f"Session '{session_id}' is already open, but its previous streamer disconnected. Confirm takeover to stream to it."
+                        }
+
+                    old_sid = existing.get('streamer_sid')
+                    if old_sid and old_sid != streamer_sid:
+                        notify_superseded_sid = old_sid
+                    existing['streamer_id'] = effective_streamer_id
+                    existing['streamer_sid'] = streamer_sid
+                    existing['streamer_connected'] = True
+                    existing['streamer_disconnected_at'] = None
+                    existing['soniox_client']._drain_audio_queue(keep_latest=0)
+                    logger.warning(f"Session '{session_id}' streamer ownership taken over by {streamer_sid}")
+                    result = {
+                        'success': True,
+                        'session_id': session_id,
+                        'action': 'taken_over',
+                        'message': f"Took over streaming for session '{session_id}'"
+                    }
+
+        if notify_started:
+            try:
+                self.socketio.emit('session_started', {
+                    'session_id': session_id,
+                    'language_b': language_b
+                }, room=session_id)
+            except Exception as e:
+                logger.error(f"Error broadcasting session_started: {e}")
+
+        if notify_superseded_sid:
+            try:
+                self.socketio.emit('stream_audio_rejected', {
+                    'session_id': session_id,
+                    'reason': 'taken_over',
+                    'message': 'Another device took over streaming for this session.'
+                }, room=notify_superseded_sid)
+            except Exception as e:
+                logger.error(f"Error notifying superseded streamer: {e}")
+
+        self._broadcast_sessions_updated()
+        return result
+
+    def reclaim_streamer(self, session_id: str, streamer_id: Optional[str],
+                         streamer_sid: str) -> Dict[str, Any]:
+        """Re-attach a reconnecting owner streamer to its active session."""
+        if not session_id or not streamer_id:
+            return {'success': False, 'reason': 'invalid_request', 'message': 'Missing session or streamer ID'}
+
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if not session:
+                return {
+                    'success': False,
+                    'session_id': session_id,
+                    'reason': 'session_stopped',
+                    'message': 'This session has ended.'
+                }
+            if session['use_local_audio']:
+                return {
+                    'success': False,
+                    'session_id': session_id,
+                    'reason': 'local_audio_active',
+                    'message': 'This session is using the server microphone.'
+                }
+            if session.get('streamer_id') != streamer_id:
+                return {
+                    'success': False,
+                    'session_id': session_id,
+                    'reason': 'taken_over',
+                    'message': 'Another device has taken over streaming for this session.'
+                }
+            session['streamer_sid'] = streamer_sid
+            session['streamer_connected'] = True
+            session['streamer_disconnected_at'] = None
+
+        self._broadcast_sessions_updated()
+        return {'success': True, 'session_id': session_id, 'message': 'Streamer reconnected'}
+
+    def mark_streamer_disconnected(self, sid: str) -> list:
+        """Mark any session actively owned by `sid` as disconnected so grace-period takeover can arm."""
+        affected = []
+        with self.lock:
+            for session_id, session in self.sessions.items():
+                if not session.get('use_local_audio') and session.get('streamer_sid') == sid:
+                    session['streamer_connected'] = False
+                    session['streamer_disconnected_at'] = time.monotonic()
+                    affected.append(session_id)
+
+        if affected:
+            logger.info(f"Streamer {sid} disconnected from session(s): {affected}")
+            self._broadcast_sessions_updated()
+            # Broadcast again right after the grace period so waiting streamer UIs unlock takeover automatically
+            timer = threading.Timer(
+                self.STREAMER_TAKEOVER_GRACE_SECONDS + 0.5,
+                self._broadcast_sessions_updated,
+            )
+            timer.daemon = True
+            timer.start()
+
+        return affected
+
+    def verify_streamer_audio(self, session_id: str, sid: str,
+                              streamer_id: Optional[str] = None):
+        """
+        Verify that `sid` / `streamer_id` is authorized to push audio to `session_id`.
+        Returns (allowed: bool, reason: Optional[str], session: Optional[dict]).
+        """
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if not session:
+                return False, 'session_stopped', None
+            if session['use_local_audio']:
+                return False, 'local_audio_session', None
+
+            owner_id = session.get('streamer_id')
+            owner_sid = session.get('streamer_sid')
+            if owner_id:
+                if streamer_id and streamer_id == owner_id:
+                    if owner_sid != sid or not session.get('streamer_connected'):
+                        session['streamer_sid'] = sid
+                        session['streamer_connected'] = True
+                        session['streamer_disconnected_at'] = None
+                elif owner_sid == sid:
+                    session['streamer_connected'] = True
+                    session['streamer_disconnected_at'] = None
+                else:
+                    return False, 'not_owner', None
+
+            session['last_audio_at'] = time.monotonic()
+            return True, None, session
+
+    def can_stop_session_from_socket(self, session_id: str, sid: str,
+                                     streamer_id: Optional[str] = None):
+        """Verify that a Socket.IO client is allowed to stop `session_id`."""
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if not session:
+                return False, f"Session '{session_id}' not found"
+            if session['use_local_audio']:
+                return False, "Use the home page to stop a server-microphone session."
+            owner_id = session.get('streamer_id')
+            owner_sid = session.get('streamer_sid')
+            if owner_id and streamer_id != owner_id and sid != owner_sid:
+                return False, "Only the active streaming device (or the home page) can stop this session."
+            return True, ''
     
     def stop_session(self, session_id: str) -> bool:
         """
@@ -1654,6 +1985,7 @@ class SessionManager:
                 return False
             
             session = self.sessions.pop(session_id)
+            owner_sid = session.get('streamer_sid')
             
         # Outside the lock, clean up threads so we don't block /health requests for 5 seconds
         session['soniox_client'].audio_capture = None
@@ -1668,12 +2000,15 @@ class SessionManager:
         # Stop Soniox client
         session['soniox_client'].stop()
         
-        # Notify clients that the session has ended
+        # Notify viewing clients and the owning browser streamer that the session has ended
         try:
             self.socketio.emit('session_stopped', {'session_id': session_id}, room=session_id)
+            if owner_sid and owner_sid != session_id:
+                self.socketio.emit('session_stopped', {'session_id': session_id}, room=owner_sid)
         except Exception as e:
             logger.error(f"Error broadcasting session_stopped: {e}")
 
+        self._broadcast_sessions_updated()
         logger.info(f"Session '{session_id}' stopped and removed")
         return True
     
@@ -1682,19 +2017,12 @@ class SessionManager:
         with self.lock:
             return self.sessions.get(session_id)
     
-    def get_all_sessions(self) -> Dict[str, Any]:
-        """Get summary of all active sessions"""
+    def get_all_sessions(self, requester_streamer_id: Optional[str] = None) -> Dict[str, Any]:
+        """Get summary of all active sessions (with per-caller ownership flags when requested)."""
         with self.lock:
             self._prune_disconnected_clients_locked()
             return {
-                sid: {
-                    'session_id': s['session_id'],
-                    'use_local_audio': s['use_local_audio'],
-                    'testing_mode': s['testing_mode'],
-                    'language_b': s.get('language_b', Config.LANGUAGE_B),
-                    'created_at': s['created_at'].isoformat(),
-                    'client_count': len(set(self.room_clients.get(sid, {}).values()))
-                }
+                sid: self._serialize_session_locked(s, requester_streamer_id=requester_streamer_id)
                 for sid, s in self.sessions.items()
             }
 
@@ -1843,9 +2171,10 @@ def streamer():
 @app.route('/api/sessions', methods=['GET'])
 def get_sessions():
     """Get list of all active sessions"""
+    requester_streamer_id = request.args.get('streamer_id')
     return jsonify({
         'success': True,
-        'sessions': session_manager.get_all_sessions()
+        'sessions': session_manager.get_all_sessions(requester_streamer_id=requester_streamer_id)
     })
 
 @app.route('/api/sessions/<session_id>', methods=['POST'])
@@ -1955,10 +2284,11 @@ def handle_connect():
 
 @socketio.on('disconnect')
 def handle_disconnect():
-    """Client disconnected — clean up room membership and client counts."""
+    """Client disconnected — clean up room membership, client counts, and streamer ownership state."""
     sid = request.sid
     logger.info(f"Client disconnected: {sid}")
     try:
+        session_manager.mark_streamer_disconnected(sid)
         tracked_rooms = set(session_manager.remove_client(sid))
         socketio_rooms = {
             room for room in socketio.server.rooms(sid, '/')
@@ -2131,40 +2461,89 @@ def handle_leave_session(data):
         'message': f"Left session '{session_id}'"
     })
 
+@socketio.on('get_streamer_sessions')
+def handle_get_streamer_sessions(data=None):
+    """Return active session states tailored with owned_by_me flags for this streamer."""
+    data = data or {}
+    streamer_id = data.get('streamer_id')
+    return {
+        'success': True,
+        'sessions': session_manager.get_all_sessions(requester_streamer_id=streamer_id)
+    }
+
 @socketio.on('start_session')
 def handle_start_session(data):
     """
-    Client requests to start a new session.
+    Client requests to start a new session, resume its own active session,
+    or take over an abandoned session whose previous streamer disconnected.
     Data: { 
         "session_id": "youth", 
         "use_local_audio": false,
-        "testing_mode": false 
+        "testing_mode": false,
+        "streamer_id": "streamer-...",
+        "takeover": false
     }
     """
-    session_id = data.get('session_id', 'main')
-    use_local_audio = data.get('use_local_audio', False)
-    testing_mode = data.get('testing_mode', Config.TESTING_MODE)
-    
-    success = session_manager.create_session(session_id, use_local_audio, testing_mode)
-    
-    emit('start_session_response', {
-        'success': success,
-        'session_id': session_id,
-        'message': f"Session '{session_id}' {'created' if success else 'failed'}"
-    })
+    data = data or {}
+    session_id = str(data.get('session_id', 'main')).strip()
+    use_local_audio = bool(data.get('use_local_audio', False))
+    testing_mode = bool(data.get('testing_mode', Config.TESTING_MODE))
+    streamer_id = data.get('streamer_id')
+    takeover = bool(data.get('takeover', False))
+
+    if not session_id:
+        emit('start_session_response', {
+            'success': False,
+            'session_id': session_id,
+            'reason': 'invalid_session_id',
+            'message': 'session_id is required'
+        })
+        return
+
+    result = session_manager.start_or_claim_streamer_session(
+        session_id=session_id,
+        streamer_id=streamer_id,
+        streamer_sid=request.sid,
+        use_local_audio=use_local_audio,
+        testing_mode=testing_mode,
+        takeover=takeover,
+    )
+    emit('start_session_response', result)
+
+@socketio.on('reclaim_streamer')
+def handle_reclaim_streamer(data):
+    """Re-attach a reconnecting owner streamer socket to its active session."""
+    data = data or {}
+    session_id = data.get('session_id')
+    streamer_id = data.get('streamer_id')
+    result = session_manager.reclaim_streamer(session_id, streamer_id, request.sid)
+    emit('reclaim_streamer_response', result)
 
 @socketio.on('stop_session')
 def handle_stop_session(data):
     """
     Client requests to stop a session.
-    Data: { "session_id": "youth" }
+    Data: { "session_id": "youth", "streamer_id": "streamer-..." }
     """
+    data = data or {}
     session_id = data.get('session_id')
+    streamer_id = data.get('streamer_id')
     
     if not session_id:
         emit('stop_session_response', {
             'success': False,
             'message': 'session_id required'
+        })
+        return
+
+    allowed, error_msg = session_manager.can_stop_session_from_socket(
+        session_id, request.sid, streamer_id=streamer_id
+    )
+    if not allowed:
+        emit('stop_session_response', {
+            'success': False,
+            'session_id': session_id,
+            'message': error_msg
         })
         return
     
@@ -2182,20 +2561,34 @@ def handle_stream_audio(data):
     Client streams audio data to a specific session.
     Data: { 
         "session_id": "youth", 
+        "streamer_id": "streamer-...",
         "audio": <binary_data_base64_or_arraybuffer> 
     }
     """
     data = data or {}
     session_id = data.get('session_id')
     audio_data = data.get('audio')
+    streamer_id = data.get('streamer_id')
     
     if not session_id or not audio_data:
         logger.warning("stream_audio: missing session_id or audio data")
         return
     
-    session = session_manager.get_session(session_id)
-    if not session:
-        logger.warning(f"stream_audio: session '{session_id}' not found")
+    allowed, reason, session = session_manager.verify_streamer_audio(
+        session_id, request.sid, streamer_id=streamer_id
+    )
+    if not allowed or session is None:
+        if reason == 'not_owner':
+            msg = 'Another device is currently streaming to this session.'
+        elif reason == 'local_audio_session':
+            msg = 'This session is using the server microphone.'
+        else:
+            msg = 'This translation session has ended.'
+        emit('stream_audio_rejected', {
+            'session_id': session_id,
+            'reason': reason,
+            'message': msg
+        })
         return
     
     # Handle different audio data formats

@@ -274,6 +274,74 @@
             margin-top: 5px;
         }
 
+        .btn-warning {
+            background: #ff9800;
+            color: white;
+        }
+
+        .btn-warning:hover:not(:disabled) {
+            background: #e68900;
+        }
+
+        .session-lock-banner {
+            display: none;
+            margin-top: 12px;
+            padding: 12px 14px;
+            border-radius: 10px;
+            font-size: 0.9rem;
+            line-height: 1.45;
+        }
+
+        .session-lock-banner.show {
+            display: block;
+        }
+
+        .session-lock-banner.locked {
+            background: #ffebee;
+            color: #b71c1c;
+            border-left: 4px solid #c62828;
+        }
+
+        .session-lock-banner.warning {
+            background: #fff3e0;
+            color: #e65100;
+            border-left: 4px solid #f57c00;
+        }
+
+        .session-lock-banner.owned {
+            background: #e8f5e9;
+            color: #1b5e20;
+            border-left: 4px solid #2e7d32;
+        }
+
+        .active-sessions-box {
+            display: none;
+            background: #f8f9fa;
+            border: 1px solid #e0e0e0;
+            border-radius: 10px;
+            padding: 12px 15px;
+            margin-bottom: 20px;
+            font-size: 0.88rem;
+            color: #444;
+        }
+
+        .active-sessions-box.show {
+            display: block;
+        }
+
+        .active-sessions-box h3 {
+            font-size: 0.9rem;
+            margin-bottom: 6px;
+            color: #333;
+        }
+
+        .active-sessions-list {
+            list-style: none;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+        }
+
         @media (max-width: 480px) {
             .container {
                 padding: 25px;
@@ -298,11 +366,16 @@
         <div id="setup-panel">
             <div class="alert alert-info">
                 This tool allows you to stream audio from your device's microphone to start a new translation session.
-                Perfect for breakout rooms or secondary meetings.
+                Active sessions are locked so two devices cannot stream to the same class at once.
+            </div>
+
+            <div class="active-sessions-box" id="active-sessions-box">
+                <h3>Currently Active Sessions</h3>
+                <ul class="active-sessions-list" id="active-sessions-list"></ul>
             </div>
 
             <div class="input-group">
-                <label for="session-id">Session ID:</label>
+                <label for="session-id">Session:</label>
                 <select id="session-id" name="session-id">
                     <option value="main">Sacrament Meeting (main)</option>
                     <option value="sunday_school" selected>Sunday School</option>
@@ -311,6 +384,7 @@
                     <option value="youth">Youth</option>
                     <option value="council">Council</option>
                 </select>
+                <div id="session-lock-banner" class="session-lock-banner"></div>
             </div>
 
             <div class="input-group">
@@ -328,11 +402,14 @@
             <button class="btn btn-primary" id="create-session-btn" onclick="createSession()">
                 Create Session
             </button>
+            <button class="btn btn-danger" id="end-owned-session-btn" onclick="endOwnedSessionFromSetup()" style="display: none;">
+                End My Active Session
+            </button>
         </div>
 
         <div id="streaming-panel" style="display: none;">
-            <div class="alert alert-info">
-                Session created! Click "Start Streaming" to begin sending audio.
+            <div class="alert alert-info" id="streaming-banner">
+                Session active! Click "Start Streaming" to begin sending audio.
             </div>
 
             <button class="btn btn-success" id="start-streaming-btn" onclick="startStreaming()">
@@ -393,6 +470,9 @@
         let currentSessionId = null;
         let isConnected = false;
         let isStreaming = false;
+        let isStartingSession = false;
+        let activeSessions = {};
+        let statusPollInterval = null;
 
         let mediaStream = null;
         let audioContext = null;
@@ -403,15 +483,44 @@
         let streamStartTime = null;
         let durationInterval = null;
 
+        const streamerId = (() => {
+            const key = 'church_translation_streamer_id';
+            try {
+                const existing = sessionStorage.getItem(key);
+                if (existing) return existing;
+                const generated = (window.crypto && typeof window.crypto.randomUUID === 'function')
+                    ? `streamer-${window.crypto.randomUUID()}`
+                    : `streamer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+                sessionStorage.setItem(key, generated);
+                return generated;
+            } catch (e) {
+                return `streamer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+            }
+        })();
+
+        const SESSION_LABELS = {
+            main: 'Sacrament Meeting (main)',
+            sunday_school: 'Sunday School',
+            elders_quorum: 'Elders Quorum',
+            relief_society: 'Relief Society',
+            youth: 'Youth',
+            council: 'Council'
+        };
+
         // ====================================================================
         // UI Elements
         // ====================================================================
         const setupPanel = document.getElementById('setup-panel');
         const streamingPanel = document.getElementById('streaming-panel');
         const sessionIdInput = document.getElementById('session-id');
+        const sessionLockBanner = document.getElementById('session-lock-banner');
+        const activeSessionsBox = document.getElementById('active-sessions-box');
+        const activeSessionsList = document.getElementById('active-sessions-list');
         const audioSourceSelect = document.getElementById('audio-source');
         const testingModeCheckbox = document.getElementById('testing-mode');
         const createSessionBtn = document.getElementById('create-session-btn');
+        const endOwnedSessionBtn = document.getElementById('end-owned-session-btn');
+        const streamingBanner = document.getElementById('streaming-banner');
         const startStreamingBtn = document.getElementById('start-streaming-btn');
         const stopStreamingBtn = document.getElementById('stop-streaming-btn');
         const connectionStatus = document.getElementById('connection-status');
@@ -422,6 +531,10 @@
         const dataSent = document.getElementById('data-sent');
         const durationDisplay = document.getElementById('duration');
         const visualizer = document.getElementById('visualizer');
+
+        function formatSessionLabel(sessionId) {
+            return SESSION_LABELS[sessionId] || sessionId.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+        }
 
         // ====================================================================
         // Initialization
@@ -457,12 +570,186 @@
         }
 
         // ====================================================================
+        // Live Session State & Locking UI
+        // ====================================================================
+        async function refreshSessionStates() {
+            try {
+                const response = await fetch(
+                    `/api/sessions?streamer_id=${encodeURIComponent(streamerId)}`,
+                    { cache: 'no-store' }
+                );
+                if (!response.ok) return;
+                const data = await response.json();
+                if (data && data.success && data.sessions) {
+                    activeSessions = data.sessions;
+                    renderSessionLocks();
+                }
+            } catch (error) {
+                console.warn('Could not refresh active sessions:', error);
+            }
+        }
+
+        function describeSessionState(info) {
+            if (!info) return 'Available';
+            if (info.owned_by_me) return 'Your active session';
+            if (info.use_local_audio) return 'Active (Server Mic)';
+            if (info.streamer_connected) return 'Active (another device)';
+            if (info.can_takeover) return 'Streamer disconnected (can take over)';
+            const wait = info.takeover_wait_seconds || 0;
+            return wait > 0 ? `Streamer reconnecting (${wait}s)` : 'Streamer reconnecting...';
+        }
+
+        let hasAutoSelectedOwnedSession = false;
+
+        function renderSessionLocks() {
+            // If this tab already owns an active session (e.g., after a refresh), select it automatically once
+            if (!hasAutoSelectedOwnedSession) {
+                const ownedSession = Object.values(activeSessions).find(info => info.owned_by_me);
+                if (ownedSession) {
+                    const matchingOption = Array.from(sessionIdInput.options).find(o => o.value === ownedSession.session_id);
+                    if (matchingOption) {
+                        sessionIdInput.value = ownedSession.session_id;
+                    }
+                    hasAutoSelectedOwnedSession = true;
+                }
+            }
+
+            // 1. Update dropdown options with clear status suffixes & lock disabled state
+            Array.from(sessionIdInput.options).forEach(option => {
+                const id = option.value;
+                const baseLabel = formatSessionLabel(id);
+                const info = activeSessions[id];
+
+                if (!info) {
+                    option.textContent = baseLabel;
+                    option.disabled = false;
+                } else if (info.owned_by_me) {
+                    option.textContent = `${baseLabel} — Your Active Session`;
+                    option.disabled = false;
+                } else if (info.use_local_audio) {
+                    option.textContent = `${baseLabel} — Locked (Server Mic)`;
+                    option.disabled = true;
+                } else if (info.streamer_connected) {
+                    option.textContent = `${baseLabel} — Locked (In Use)`;
+                    option.disabled = true;
+                } else if (info.can_takeover) {
+                    option.textContent = `${baseLabel} — Disconnected (Take Over)`;
+                    option.disabled = false;
+                } else {
+                    const wait = info.takeover_wait_seconds || 0;
+                    option.textContent = wait > 0
+                        ? `${baseLabel} — Reconnecting (${wait}s)`
+                        : `${baseLabel} — Reconnecting...`;
+                    option.disabled = true;
+                }
+            });
+
+            // 2. Render compact "Currently Active Sessions" summary box
+            const activeEntries = Object.values(activeSessions);
+            activeSessionsList.replaceChildren();
+            if (activeEntries.length > 0) {
+                activeEntries.forEach(info => {
+                    const li = document.createElement('li');
+                    li.textContent = `• ${formatSessionLabel(info.session_id)}: ${describeSessionState(info)}`;
+                    activeSessionsList.appendChild(li);
+                });
+                activeSessionsBox.classList.add('show');
+            } else {
+                activeSessionsBox.classList.remove('show');
+            }
+
+            // 3. Update banner & action button for the currently selected session
+            updateSelectedSessionControls();
+        }
+
+        function updateSelectedSessionControls() {
+            if (isStartingSession) return;
+
+            const selectedId = sessionIdInput.value;
+            const info = activeSessions[selectedId];
+
+            sessionLockBanner.className = 'session-lock-banner';
+            createSessionBtn.className = 'btn btn-primary';
+            endOwnedSessionBtn.style.display = 'none';
+
+            if (!info) {
+                createSessionBtn.disabled = false;
+                createSessionBtn.textContent = 'Create Session';
+                return;
+            }
+
+            if (info.owned_by_me) {
+                sessionLockBanner.textContent =
+                    'You already have this session active on this device. Resume streaming to continue without disconnecting listeners, or end the session.';
+                sessionLockBanner.classList.add('show', 'owned');
+                createSessionBtn.className = 'btn btn-success';
+                createSessionBtn.disabled = false;
+                createSessionBtn.textContent = 'Resume Session';
+                endOwnedSessionBtn.style.display = 'block';
+                return;
+            }
+
+            if (info.use_local_audio) {
+                sessionLockBanner.textContent =
+                    'This session is already running using the server microphone and is locked. Stop it from the home page first if you need to stream from a browser.';
+                sessionLockBanner.classList.add('show', 'locked');
+                createSessionBtn.disabled = true;
+                createSessionBtn.textContent = 'Session Locked (Server Mic)';
+                return;
+            }
+
+            if (info.streamer_connected) {
+                sessionLockBanner.textContent =
+                    'This session is already being streamed by another device and is locked until that session is stopped (or stopped from the home page).';
+                sessionLockBanner.classList.add('show', 'locked');
+                createSessionBtn.disabled = true;
+                createSessionBtn.textContent = 'Session In Use';
+                return;
+            }
+
+            if (info.can_takeover) {
+                sessionLockBanner.textContent =
+                    'The previous streaming device for this session disconnected. You can take over streaming so listeners stay connected.';
+                sessionLockBanner.classList.add('show', 'warning');
+                createSessionBtn.className = 'btn btn-warning';
+                createSessionBtn.disabled = false;
+                createSessionBtn.textContent = 'Take Over Session';
+                return;
+            }
+
+            const wait = info.takeover_wait_seconds || 0;
+            sessionLockBanner.textContent = wait > 0
+                ? `The current streaming device just disconnected and may be reconnecting. Takeover unlocks in ${wait}s if it does not return.`
+                : 'The current streaming device just disconnected and may be reconnecting.';
+            sessionLockBanner.classList.add('show', 'warning');
+            createSessionBtn.disabled = true;
+            createSessionBtn.textContent = wait > 0 ? `Waiting (${wait}s)...` : 'Waiting for Streamer...';
+        }
+
+        function resetToSetupPanel(alertMessage = null, alertType = 'info') {
+            stopStreaming(true);
+            currentSessionId = null;
+            isStartingSession = false;
+
+            setupPanel.style.display = 'block';
+            streamingPanel.style.display = 'none';
+            bytesSent = 0;
+            updateStats();
+            durationDisplay.textContent = '00:00';
+
+            refreshSessionStates();
+            if (alertMessage) {
+                showAlert(alertMessage, alertType);
+            }
+        }
+
+        // ====================================================================
         // Session Management
         // ====================================================================
         async function createSession() {
             const sessionId = sessionIdInput.value.trim();
             if (!sessionId) {
-                showAlert('Please enter a session ID', 'error');
+                showAlert('Please select a session', 'error');
                 return;
             }
 
@@ -471,48 +758,113 @@
                 return;
             }
 
+            const info = activeSessions[sessionId];
+            let takeover = false;
+
+            if (info && !info.owned_by_me) {
+                if (info.use_local_audio || info.streamer_connected) {
+                    showAlert('This session is already active and locked.', 'error');
+                    renderSessionLocks();
+                    return;
+                }
+                if (!info.can_takeover) {
+                    showAlert('Please wait while the previous streamer attempts to reconnect.', 'warning');
+                    renderSessionLocks();
+                    return;
+                }
+                const label = formatSessionLabel(sessionId);
+                if (!confirm(`The previous streaming device for "${label}" has disconnected. Take over streaming for this session?`)) {
+                    return;
+                }
+                takeover = true;
+            }
+
+            isStartingSession = true;
             createSessionBtn.disabled = true;
-            createSessionBtn.textContent = 'Creating...';
+            createSessionBtn.textContent = takeover ? 'Taking over...' : (info && info.owned_by_me ? 'Resuming...' : 'Creating...');
 
             try {
-                // Connect to server
-                await initializeSocket();
+                await ensureSocketConnected();
 
-                // Create session on server
                 const testingMode = testingModeCheckbox.checked;
                 socket.emit('start_session', {
                     session_id: sessionId,
                     use_local_audio: false,
-                    testing_mode: testingMode
+                    testing_mode: testingMode,
+                    streamer_id: streamerId,
+                    takeover: takeover
                 });
 
-                // Wait for response
-                socket.once('start_session_response', (data) => {
-                    if (data.success) {
-                        currentSessionId = sessionId;
-                        sessionName.textContent = sessionId;
+                const response = await new Promise((resolve, reject) => {
+                    const timeout = setTimeout(() => {
+                        socket.off('start_session_response', onResp);
+                        reject(new Error('Server timed out responding to start_session'));
+                    }, 10000);
 
-                        // Switch to streaming panel
-                        setupPanel.style.display = 'none';
-                        streamingPanel.style.display = 'block';
-
-                        showAlert('Session created successfully!', 'info');
-                    } else {
-                        showAlert('Failed to create session: ' + data.message, 'error');
-                        createSessionBtn.disabled = false;
-                        createSessionBtn.textContent = 'Create Session';
+                    function onResp(data) {
+                        clearTimeout(timeout);
+                        resolve(data);
                     }
+                    socket.once('start_session_response', onResp);
                 });
+
+                isStartingSession = false;
+
+                if (response && response.success) {
+                    currentSessionId = sessionId;
+                    sessionName.textContent = formatSessionLabel(sessionId);
+
+                    if (response.action === 'resumed') {
+                        streamingBanner.textContent = 'Resumed your active session! Click "Start Streaming" to send audio.';
+                    } else if (response.action === 'taken_over') {
+                        streamingBanner.textContent = 'You took over this session! Click "Start Streaming" to send audio.';
+                    } else {
+                        streamingBanner.textContent = 'Session created! Click "Start Streaming" to begin sending audio.';
+                    }
+
+                    setupPanel.style.display = 'none';
+                    streamingPanel.style.display = 'block';
+                    showAlert(response.message || 'Session ready!', 'info');
+                } else {
+                    showAlert((response && response.message) || 'Failed to start session', 'error');
+                    await refreshSessionStates();
+                    updateSelectedSessionControls();
+                }
 
             } catch (error) {
                 console.error('Error creating session:', error);
+                isStartingSession = false;
                 showAlert('Connection error: ' + error.message, 'error');
-                createSessionBtn.disabled = false;
-                createSessionBtn.textContent = 'Create Session';
+                await refreshSessionStates();
+                updateSelectedSessionControls();
+            }
+        }
+
+        async function endOwnedSessionFromSetup() {
+            const sessionId = sessionIdInput.value.trim();
+            const info = activeSessions[sessionId];
+            if (!info || !info.owned_by_me) {
+                refreshSessionStates();
+                return;
+            }
+            if (!confirm(`End your active "${formatSessionLabel(sessionId)}" session?`)) {
+                return;
+            }
+            try {
+                await ensureSocketConnected();
+                socket.emit('stop_session', {
+                    session_id: sessionId,
+                    streamer_id: streamerId
+                });
+                showAlert(`Ending ${formatSessionLabel(sessionId)}...`, 'info');
+                setTimeout(refreshSessionStates, 400);
+            } catch (error) {
+                showAlert('Error ending session: ' + error.message, 'error');
             }
         }
 
         async function startStreaming() {
+            if (!currentSessionId) return;
             try {
                 startStreamingBtn.disabled = true;
 
@@ -567,10 +919,11 @@
                         }
                     }
 
-                    // Send raw binary PCM to server (far smaller and faster than JSON arrays)
-                    if (socket && socket.connected) {
+                    // Send raw binary PCM to server along with streamer_id for ownership verification
+                    if (socket && socket.connected && currentSessionId) {
                         socket.emit('stream_audio', {
                             session_id: currentSessionId,
+                            streamer_id: streamerId,
                             audio: pcmData.buffer
                         });
 
@@ -604,7 +957,8 @@
             }
         }
 
-        function stopStreaming() {
+        function stopStreaming(silent = false) {
+            const wasStreaming = isStreaming;
             isStreaming = false;
 
             if (scriptProcessor) {
@@ -623,7 +977,7 @@
             }
 
             if (audioContext) {
-                audioContext.close();
+                audioContext.close().catch(() => {});
                 audioContext = null;
             }
 
@@ -638,95 +992,129 @@
             stopStreamingBtn.style.display = 'none';
             startStreamingBtn.disabled = false;
 
-            showAlert('Streaming stopped', 'info');
+            if (!silent && wasStreaming) {
+                showAlert('Streaming stopped', 'info');
+            }
         }
 
         function stopSession() {
-            stopStreaming();
-
-            if (socket) {
+            const sessionToStop = currentSessionId;
+            if (socket && socket.connected && sessionToStop) {
                 socket.emit('stop_session', {
-                    session_id: currentSessionId
+                    session_id: sessionToStop,
+                    streamer_id: streamerId
                 });
-                socket.removeAllListeners();
-                if (socket.io) socket.io.off();
-                socket.disconnect();
-                socket = null;
             }
-
-            // Reset UI
-            setupPanel.style.display = 'block';
-            streamingPanel.style.display = 'none';
-            createSessionBtn.disabled = false;
-            createSessionBtn.textContent = 'Create Session';
-            bytesSent = 0;
-            updateStats();
-            durationDisplay.textContent = '00:00';
-
-            showAlert('Session ended', 'info');
+            resetToSetupPanel('Session ended', 'info');
         }
 
         // ====================================================================
-        // Socket.IO
+        // Socket.IO (Persistent for live lock updates & seamless owner reclaim)
         // ====================================================================
         function initializeSocket() {
-            return new Promise((resolve, reject) => {
-                console.log('Connecting to server...');
-                let settled = false;
+            if (socket) {
+                return socket;
+            }
 
-                if (socket) {
-                    socket.removeAllListeners();
-                    if (socket.io) socket.io.off();
-                    socket.disconnect();
-                    socket = null;
+            console.log('Connecting streamer socket to server...');
+            socket = io({
+                transports: ['polling', 'websocket'],
+                upgrade: true,
+                forceNew: true,
+                reconnection: true,
+                reconnectionAttempts: Infinity,
+                reconnectionDelay: 1000,
+                reconnectionDelayMax: 5000,
+                timeout: 10000
+            });
+
+            socket.on('connect', () => {
+                console.log('Connected to server');
+                isConnected = true;
+                connectionStatus.classList.remove('error');
+                connectionStatus.classList.add('active');
+                connectionText.textContent = 'Connected';
+
+                // Reclaim ownership automatically if we are mid-session after a brief disconnect
+                if (currentSessionId) {
+                    socket.emit('reclaim_streamer', {
+                        session_id: currentSessionId,
+                        streamer_id: streamerId
+                    });
+                } else {
+                    refreshSessionStates();
                 }
+            });
 
-                socket = io({
-                    transports: ['polling', 'websocket'],
-                    upgrade: true,
-                    forceNew: true,
-                    reconnection: true,
-                    reconnectionAttempts: Infinity,
-                    reconnectionDelay: 1000,
-                    reconnectionDelayMax: 5000,
-                    timeout: 10000
-                });
+            socket.on('reclaim_streamer_response', (data) => {
+                if (!data || data.session_id !== currentSessionId) return;
+                if (data.success) {
+                    console.log('Reclaimed active streamer session:', currentSessionId);
+                } else {
+                    resetToSetupPanel(data.message || 'This session is no longer active on this device.', 'error');
+                }
+            });
 
-                socket.on('connect', () => {
-                    console.log('Connected to server');
-                    isConnected = true;
-                    connectionStatus.classList.remove('error');
-                    connectionStatus.classList.add('active');
-                    connectionText.textContent = 'Connected';
-                    if (!settled) {
-                        settled = true;
-                        resolve();
-                    }
-                });
+            socket.on('sessions_updated', () => {
+                // Re-fetch with our streamer_id so owned_by_me stays exact without exposing IDs
+                if (!currentSessionId) {
+                    refreshSessionStates();
+                }
+            });
 
-                socket.on('disconnect', (reason) => {
-                    console.log('Disconnected from server:', reason);
-                    isConnected = false;
-                    connectionStatus.classList.remove('active');
-                    connectionStatus.classList.add('error');
-                    connectionText.textContent = 'Reconnecting...';
-                    if (reason === 'io server disconnect' && socket) {
-                        setTimeout(() => {
-                            if (socket && !socket.connected) socket.connect();
-                        }, 1000);
-                    }
-                });
+            socket.on('session_stopped', (data) => {
+                if (currentSessionId && data && data.session_id === currentSessionId) {
+                    resetToSetupPanel('Session was stopped.', 'warning');
+                } else {
+                    refreshSessionStates();
+                }
+            });
 
-                socket.on('connect_error', (error) => {
-                    console.error('Connection error:', error);
-                    connectionStatus.classList.remove('active');
-                    connectionStatus.classList.add('error');
-                    connectionText.textContent = 'Reconnecting...';
-                    if (!settled) {
-                        settled = true;
-                        reject(error);
-                    }
-                });
+            socket.on('stream_audio_rejected', (data) => {
+                if (!data || (currentSessionId && data.session_id !== currentSessionId)) return;
+                resetToSetupPanel(data.message || 'Streaming was stopped because this session is no longer owned by this device.', 'error');
+            });
+
+            socket.on('disconnect', (reason) => {
+                console.log('Disconnected from server:', reason);
+                isConnected = false;
+                connectionStatus.classList.remove('active');
+                connectionStatus.classList.add('error');
+                connectionText.textContent = 'Reconnecting...';
+                if (reason === 'io server disconnect' && socket) {
+                    setTimeout(() => {
+                        if (socket && !socket.connected) socket.connect();
+                    }, 1000);
+                }
+            });
+
+            socket.on('connect_error', (error) => {
+                console.error('Connection error:', error);
+                connectionStatus.classList.remove('active');
+                connectionStatus.classList.add('error');
+                connectionText.textContent = 'Reconnecting...';
+            });
+
+            return socket;
+        }
+
+        function ensureSocketConnected() {
+            const s = initializeSocket();
+            if (s.connected) {
+                return Promise.resolve();
+            }
+            return new Promise((resolve, reject) => {
+                const timeout = setTimeout(() => {
+                    s.off('connect', onConnect);
+                    reject(new Error('Could not connect to server'));
+                }, 10000);
+
+                function onConnect() {
+                    clearTimeout(timeout);
+                    resolve();
+                }
+                s.once('connect', onConnect);
+                s.connect();
             });
         }
 
@@ -789,15 +1177,46 @@
         // ====================================================================
         // Initialize
         // ====================================================================
+        sessionIdInput.addEventListener('change', updateSelectedSessionControls);
+
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+                if (currentSessionId && socket && !socket.connected) {
+                    socket.connect();
+                } else if (!currentSessionId) {
+                    refreshSessionStates();
+                }
+            }
+        });
+
+        window.addEventListener('online', () => {
+            if (currentSessionId && socket && !socket.connected) {
+                socket.connect();
+            } else if (!currentSessionId) {
+                refreshSessionStates();
+            }
+        });
+
         document.addEventListener('DOMContentLoaded', () => {
             initAudioDevices();
             initVisualizer();
+            initializeSocket();
+            refreshSessionStates();
+            statusPollInterval = setInterval(() => {
+                if (!currentSessionId && document.visibilityState !== 'hidden') {
+                    refreshSessionStates();
+                }
+            }, 5000);
             console.log('Audio Streamer initialized');
         });
 
         // Cleanup on page unload
         window.addEventListener('beforeunload', () => {
-            stopStreaming();
+            if (statusPollInterval) {
+                clearInterval(statusPollInterval);
+                statusPollInterval = null;
+            }
+            stopStreaming(true);
             if (socket) {
                 socket.disconnect();
             }
