@@ -365,27 +365,55 @@
         // ====================================================================
         // System Status Check
         // ====================================================================
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
         async function checkSystemStatus() {
+            const statusDot = document.querySelector('.status-dot');
             try {
-                const response = await fetch('/health');
+                const response = await fetch('/health', { cache: 'no-store' });
+                if (!response.ok) {
+                    throw new Error(`Health check returned ${response.status}`);
+                }
                 const data = await response.json();
 
-                document.getElementById('server-status').textContent = data.status === 'healthy' ? 'Online' : 'Offline';
-                if (data.session_names && data.session_names.length > 0) {
-                    document.getElementById('active-sessions').innerHTML = '<span style="font-size: 1.2rem">' + data.session_names.map(formatSessionName).join('<br>') + '</span>';
+                const isHealthy = data.status === 'healthy';
+                document.getElementById('server-status').textContent = isHealthy ? 'Online' : 'Offline';
+                if (statusDot) {
+                    statusDot.classList.toggle('active', isHealthy);
+                    statusDot.classList.toggle('inactive', !isHealthy);
+                }
+
+                const sessionNames = Array.isArray(data.session_names) ? data.session_names : [];
+                if (sessionNames.length > 0) {
+                    document.getElementById('active-sessions').innerHTML =
+                        '<span style="font-size: 1.2rem">' +
+                        sessionNames.map(name => escapeHtml(formatSessionName(name))).join('<br>') +
+                        '</span>';
                 } else {
                     document.getElementById('active-sessions').textContent = 'None';
                 }
 
-                // Per-room device counts
+                // Per-room device counts (active sessions + any waiting rooms with connected devices)
                 const details = data.session_details || {};
-                const deviceLines = data.session_names && data.session_names.length > 0
-                    ? data.session_names.map(name => {
-                        const count = (details[name] || {}).client_count || 0;
-                        return `${formatSessionName(name)}: ${count}`;
-                    }).join('<br>')
-                    : 'None';
-                document.getElementById('connected-devices').innerHTML = deviceLines;
+                const waitingRooms = data.waiting_rooms || {};
+                const lines = [];
+
+                sessionNames.forEach(name => {
+                    const count = (details[name] || {}).client_count || 0;
+                    lines.push(`${escapeHtml(formatSessionName(name))}: ${count}`);
+                });
+
+                Object.entries(waitingRooms).forEach(([roomId, count]) => {
+                    if (count > 0) {
+                        lines.push(`${escapeHtml(formatSessionName(roomId))} (waiting): ${count}`);
+                    }
+                });
+
+                document.getElementById('connected-devices').innerHTML = lines.length > 0 ? lines.join('<br>') : 'None';
 
                 document.getElementById('testing-mode').textContent = data.testing_mode ? 'Yes' : 'No';
 
@@ -395,13 +423,15 @@
                     if (sel) sel.value = data.language_b;
                 }
 
-                updateControls(data.session_names || []);
+                updateControls(sessionNames);
 
             } catch (error) {
                 console.error('Error checking system status:', error);
                 document.getElementById('server-status').textContent = 'Error';
-                document.querySelector('.status-dot').classList.remove('active');
-                document.querySelector('.status-dot').classList.add('inactive');
+                if (statusDot) {
+                    statusDot.classList.remove('active');
+                    statusDot.classList.add('inactive');
+                }
             }
         }
 

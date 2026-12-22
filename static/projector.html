@@ -403,6 +403,28 @@
         let socket = null;
         let currentSessionId = null;
         let isConnected = false;
+        let manualDisconnect = false;
+        let hasConnectedOnce = false;
+        let pendingReconnectToast = false;
+        let heartbeatInterval = null;
+        let reconnectWatchdogTimer = null;
+        let serverDisconnectTimer = null;
+        let pingInFlight = false;
+
+        const clientId = (() => {
+            const key = 'church_translation_client_id_projector';
+            try {
+                const existing = sessionStorage.getItem(key);
+                if (existing) return existing;
+                const generated = (window.crypto && typeof window.crypto.randomUUID === 'function')
+                    ? `projector-${window.crypto.randomUUID()}`
+                    : `projector-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+                sessionStorage.setItem(key, generated);
+                return generated;
+            } catch (e) {
+                return `projector-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+            }
+        })();
 
         // Translation history
         let englishTexts = [];
@@ -474,6 +496,9 @@
             }
 
             currentSessionId = sessionId;
+            manualDisconnect = false;
+            hasConnectedOnce = false;
+            pendingReconnectToast = false;
             sessionNameBadge.textContent = formatSessionName(sessionId);
 
             // Hide selection, show display
@@ -482,6 +507,15 @@
 
             // Initialize socket connection
             initializeSocket();
+        }
+
+        function returnToSessionSelection() {
+            manualDisconnect = true;
+            teardownSocket(true);
+            currentSessionId = null;
+            isConnected = false;
+            displayScreen.classList.remove('active');
+            sessionSelection.style.display = 'flex';
         }
 
         function formatSessionName(sessionId) {
@@ -497,30 +531,167 @@
         }
 
         // ====================================================================
-        // Socket.IO Connection
+        // Socket.IO Connection & Auto-Recovery
         // ====================================================================
+        function emitJoinSession() {
+            if (!socket || !socket.connected || !currentSessionId) return;
+            socket.emit('join_session', {
+                session_id: currentSessionId,
+                password: currentSessionId === 'council' ? councilPassword.value : undefined,
+                client_id: clientId
+            });
+        }
+
+        function clearConnectionTimers() {
+            if (heartbeatInterval) {
+                clearInterval(heartbeatInterval);
+                heartbeatInterval = null;
+            }
+            if (reconnectWatchdogTimer) {
+                clearTimeout(reconnectWatchdogTimer);
+                reconnectWatchdogTimer = null;
+            }
+            if (serverDisconnectTimer) {
+                clearTimeout(serverDisconnectTimer);
+                serverDisconnectTimer = null;
+            }
+            pingInFlight = false;
+        }
+
+        function teardownSocket(emitLeave = false) {
+            clearConnectionTimers();
+            if (socket) {
+                const oldSocket = socket;
+                socket = null;
+                try {
+                    if (emitLeave && oldSocket.connected && currentSessionId) {
+                        oldSocket.emit('leave_session', { session_id: currentSessionId });
+                    }
+                    oldSocket.removeAllListeners();
+                    if (oldSocket.io) {
+                        oldSocket.io.off();
+                    }
+                    oldSocket.disconnect();
+                } catch (e) {
+                    console.warn('Error tearing down socket:', e);
+                }
+            }
+        }
+
+        function startReconnectWatchdog() {
+            if (manualDisconnect || !currentSessionId || reconnectWatchdogTimer) return;
+            reconnectWatchdogTimer = setTimeout(() => {
+                reconnectWatchdogTimer = null;
+                if (!manualDisconnect && currentSessionId && (!socket || !socket.connected)) {
+                    console.warn('Reconnect stalled — creating fresh Socket.IO connection');
+                    forceReconnect();
+                }
+            }, 20000);
+        }
+
+        function startHeartbeat() {
+            if (heartbeatInterval) {
+                clearInterval(heartbeatInterval);
+            }
+            heartbeatInterval = setInterval(() => {
+                if (document.visibilityState === 'hidden') return;
+                verifyConnectionHealth(false);
+            }, 15000);
+        }
+
+        function forceReconnect() {
+            if (manualDisconnect || !currentSessionId) return;
+            isConnected = false;
+            pendingReconnectToast = true;
+            updateStatus('Reconnecting...', false);
+            initializeSocket();
+        }
+
+        function verifyConnectionHealth(immediateReconnectIfDisconnected = false) {
+            if (manualDisconnect || !currentSessionId) return;
+
+            if (!socket) {
+                forceReconnect();
+                return;
+            }
+
+            if (!socket.connected) {
+                if (immediateReconnectIfDisconnected) {
+                    console.log('Network/tab active while disconnected — forcing fresh reconnect');
+                    forceReconnect();
+                } else {
+                    startReconnectWatchdog();
+                }
+                return;
+            }
+
+            if (pingInFlight) return;
+            pingInFlight = true;
+            let settled = false;
+            const activeSocket = socket;
+
+            const pingTimeout = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                pingInFlight = false;
+                if (socket === activeSocket && !manualDisconnect) {
+                    console.warn('Server heartbeat timed out — forcing reconnect');
+                    forceReconnect();
+                }
+            }, 4000);
+
+            activeSocket.emit('client_ping', { session_id: currentSessionId }, (ack) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(pingTimeout);
+                pingInFlight = false;
+                if (socket !== activeSocket || manualDisconnect) return;
+                if (ack && ack.ok && !ack.in_session) {
+                    console.warn('Server reported socket not in session room — rejoining');
+                    emitJoinSession();
+                }
+            });
+        }
+
         function initializeSocket() {
+            teardownSocket(false);
             console.log('Connecting to server...');
-            updateStatus('Connecting...', false);
+            updateStatus(hasConnectedOnce ? 'Reconnecting...' : 'Connecting...', false);
 
             socket = io({
-                transports: ['websocket', 'polling'],
+                transports: ['polling', 'websocket'],
+                upgrade: true,
+                forceNew: true,
                 reconnection: true,
+                reconnectionAttempts: Infinity,
                 reconnectionDelay: 1000,
-                reconnectionAttempts: 10
+                reconnectionDelayMax: 5000,
+                randomizationFactor: 0.3,
+                timeout: 10000
             });
 
-            // Connection established
+            // Connection established (fires on both initial connect and every reconnect)
             socket.on('connect', () => {
                 console.log('Connected to server');
                 isConnected = true;
-                updateStatus('Connected', true);
+                if (reconnectWatchdogTimer) {
+                    clearTimeout(reconnectWatchdogTimer);
+                    reconnectWatchdogTimer = null;
+                }
+                if (serverDisconnectTimer) {
+                    clearTimeout(serverDisconnectTimer);
+                    serverDisconnectTimer = null;
+                }
+                const wasReconnect = hasConnectedOnce;
+                hasConnectedOnce = true;
+                if (wasReconnect) {
+                    pendingReconnectToast = true;
+                }
+                updateStatus(wasReconnect ? 'Reconnecting...' : 'Connected', true);
 
                 // Join the session room
-                socket.emit('join_session', {
-                    session_id: currentSessionId,
-                    password: currentSessionId === 'council' ? councilPassword.value : undefined
-                });
+                emitJoinSession();
+                startHeartbeat();
             });
 
             // Join response
@@ -530,11 +701,31 @@
                     if (data.language_b) {
                         updateSecondaryLanguage(data.language_b);
                     }
-                    showMessage(`Joined session: ${currentSessionId}`, 'success');
-                    updateStatus('Active', true);
+                    if (pendingReconnectToast) {
+                        pendingReconnectToast = false;
+                        showMessage('Reconnected successfully', 'success');
+                    } else {
+                        showMessage(`Joined session: ${formatSessionName(currentSessionId)}`, 'success');
+                    }
+                    updateStatus(data.session_active === false ? 'Waiting for session...' : 'Active', true);
                 } else {
-                    showMessage('Failed to join session', 'error');
+                    showMessage(data.message || 'Failed to join session', 'error');
+                    returnToSessionSelection();
                 }
+            });
+
+            // Session lifecycle updates
+            socket.on('session_started', (data) => {
+                if (data.session_id !== currentSessionId) return;
+                if (data.language_b) {
+                    updateSecondaryLanguage(data.language_b);
+                }
+                updateStatus('Active', true);
+            });
+
+            socket.on('session_stopped', (data) => {
+                if (data.session_id !== currentSessionId) return;
+                updateStatus('Session ended', true);
             });
 
             // Translation updates
@@ -553,23 +744,51 @@
             socket.on('disconnect', (reason) => {
                 console.log('Disconnected:', reason);
                 isConnected = false;
-                updateStatus('Disconnected', false);
+                pingInFlight = false;
+                if (manualDisconnect) return;
+
+                pendingReconnectToast = true;
+                updateStatus('Reconnecting...', false);
                 showMessage('Connection lost. Reconnecting...', 'error');
+
+                // Socket.IO does not auto-reconnect after an explicit server-side disconnect
+                if (reason === 'io server disconnect') {
+                    if (serverDisconnectTimer) clearTimeout(serverDisconnectTimer);
+                    serverDisconnectTimer = setTimeout(() => {
+                        serverDisconnectTimer = null;
+                        if (!manualDisconnect && socket && !socket.connected) {
+                            socket.connect();
+                        }
+                    }, 1000);
+                }
+                startReconnectWatchdog();
             });
 
-            // Reconnection
-            socket.on('reconnect', (attemptNumber) => {
-                console.log('Reconnected after', attemptNumber, 'attempts');
-                isConnected = true;
-                updateStatus('Reconnected', true);
-                showMessage('Reconnected successfully', 'success');
-
-                // Rejoin session
-                socket.emit('join_session', {
-                    session_id: currentSessionId,
-                    password: currentSessionId === 'council' ? councilPassword.value : undefined
-                });
+            // Connection / manager events (Socket.IO v4 Manager API)
+            socket.on('connect_error', (error) => {
+                console.warn('Connection error:', error && error.message ? error.message : error);
+                isConnected = false;
+                if (!manualDisconnect) {
+                    updateStatus('Reconnecting...', false);
+                    startReconnectWatchdog();
+                }
             });
+
+            socket.io.on('reconnect_attempt', (attemptNumber) => {
+                console.log('Reconnect attempt', attemptNumber);
+                if (!manualDisconnect) {
+                    updateStatus(`Reconnecting (${attemptNumber})...`, false);
+                }
+            });
+
+            socket.io.on('reconnect_failed', () => {
+                console.warn('Manager reconnect_failed — forcing fresh connection');
+                if (!manualDisconnect) {
+                    setTimeout(() => forceReconnect(), 2000);
+                }
+            });
+
+            startReconnectWatchdog();
         }
 
         // ====================================================================
@@ -719,6 +938,40 @@
             if (e.key === 'Escape' && document.fullscreenElement) {
                 document.exitFullscreen();
             }
+        });
+
+        // ====================================================================
+        // Browser Lifecycle & Network Recovery
+        // ====================================================================
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+                verifyConnectionHealth(true);
+            }
+        });
+
+        window.addEventListener('online', () => {
+            console.log('Browser online — verifying connection');
+            verifyConnectionHealth(true);
+        });
+
+        window.addEventListener('offline', () => {
+            console.log('Browser offline');
+            if (!manualDisconnect && currentSessionId) {
+                isConnected = false;
+                pendingReconnectToast = true;
+                updateStatus('Offline — waiting...', false);
+            }
+        });
+
+        window.addEventListener('pageshow', (event) => {
+            if (event.persisted) {
+                verifyConnectionHealth(true);
+            }
+        });
+
+        window.addEventListener('beforeunload', () => {
+            manualDisconnect = true;
+            teardownSocket(true);
         });
 
         // ====================================================================

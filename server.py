@@ -1043,9 +1043,153 @@ class SessionManager:
         """
         self.socketio = socketio_instance
         self.sessions: Dict[str, Dict[str, Any]] = {}
+        self.room_clients: Dict[str, Dict[str, str]] = defaultdict(dict)
+        self.sid_rooms: Dict[str, set] = defaultdict(set)
         self.lock = threading.Lock()
         
         logger.info("SessionManager initialized")
+
+    def _is_sid_connected(self, sid: str) -> bool:
+        """Check whether a Socket.IO session ID is still actively connected."""
+        server = getattr(self.socketio, 'server', None)
+        manager = getattr(server, 'manager', None)
+        if manager is None or not hasattr(manager, 'is_connected'):
+            return True
+        if not manager.is_connected(sid, '/'):
+            return False
+        eio = getattr(server, 'eio', None)
+        eio_sockets = getattr(eio, 'sockets', None)
+        if eio_sockets:
+            eio_sid = manager.eio_sid_from_sid(sid, '/')
+            eio_sock = eio_sockets.get(eio_sid)
+            if eio_sock is None or getattr(eio_sock, 'closed', False) or getattr(eio_sock, 'closing', False):
+                return False
+        return True
+
+    def _prune_disconnected_clients_locked(self, session_id: Optional[str] = None):
+        """Remove any tracked sockets that are no longer connected. Caller must hold self.lock."""
+        room_ids = [session_id] if session_id is not None else list(self.room_clients.keys())
+        for room_id in room_ids:
+            clients = self.room_clients.get(room_id)
+            if not clients:
+                continue
+            stale_sids = [sid for sid in list(clients.keys()) if not self._is_sid_connected(sid)]
+            for sid in stale_sids:
+                clients.pop(sid, None)
+                rooms = self.sid_rooms.get(sid)
+                if rooms is not None:
+                    rooms.discard(room_id)
+                    if not rooms:
+                        self.sid_rooms.pop(sid, None)
+                session = self.sessions.get(room_id)
+                if session:
+                    session['soniox_client'].remove_audio_listener(sid)
+            if not clients:
+                self.room_clients.pop(room_id, None)
+
+    def add_client(self, session_id: str, sid: str, client_id: Optional[str] = None) -> list:
+        """
+        Register a socket as a member of a session room.
+        Idempotent for repeated joins to the same room, and removes membership
+        from any other session rooms previously joined by this socket.
+
+        Returns:
+            List of previous session IDs the socket was removed from.
+        """
+        effective_client_id = client_id.strip() if isinstance(client_id, str) and client_id.strip() else sid
+        with self.lock:
+            previous_sessions = [r for r in self.sid_rooms.get(sid, set()) if r != session_id]
+            for old_session_id in previous_sessions:
+                old_clients = self.room_clients.get(old_session_id)
+                if old_clients is not None:
+                    old_clients.pop(sid, None)
+                    if not old_clients:
+                        self.room_clients.pop(old_session_id, None)
+                self.sid_rooms[sid].discard(old_session_id)
+
+            self.room_clients[session_id][sid] = effective_client_id
+            self.sid_rooms[sid].add(session_id)
+            return previous_sessions
+
+    def remove_client(self, sid: str, session_id: Optional[str] = None) -> list:
+        """
+        Remove a socket from one specific session room or from all session rooms.
+        Idempotent and thread-safe.
+
+        Returns:
+            List of session IDs the socket was removed from.
+        """
+        removed_sessions = []
+        with self.lock:
+            if session_id is not None:
+                clients = self.room_clients.get(session_id)
+                if clients is not None and sid in clients:
+                    clients.pop(sid, None)
+                    removed_sessions.append(session_id)
+                    if not clients:
+                        self.room_clients.pop(session_id, None)
+                rooms = self.sid_rooms.get(sid)
+                if rooms is not None:
+                    rooms.discard(session_id)
+                    if not rooms:
+                        self.sid_rooms.pop(sid, None)
+                return removed_sessions
+
+            tracked_rooms = self.sid_rooms.pop(sid, set())
+            for room_id in list(tracked_rooms):
+                clients = self.room_clients.get(room_id)
+                if clients is not None and sid in clients:
+                    clients.pop(sid, None)
+                    removed_sessions.append(room_id)
+                    if not clients:
+                        self.room_clients.pop(room_id, None)
+            # Defensive cleanup in case room_clients and sid_rooms ever diverged
+            for room_id in list(self.room_clients.keys()):
+                clients = self.room_clients[room_id]
+                if sid in clients:
+                    clients.pop(sid, None)
+                    if room_id not in removed_sessions:
+                        removed_sessions.append(room_id)
+                    if not clients:
+                        self.room_clients.pop(room_id, None)
+            return removed_sessions
+
+    def get_client_count(self, session_id: str) -> int:
+        """Return the number of unique connected devices in a session room."""
+        with self.lock:
+            self._prune_disconnected_clients_locked(session_id)
+            clients = self.room_clients.get(session_id, {})
+            return len(set(clients.values()))
+
+    def is_client_in_session(self, sid: str, session_id: str) -> bool:
+        """Return True if the given socket is tracked and connected in session_id."""
+        with self.lock:
+            return sid in self.room_clients.get(session_id, {}) and self._is_sid_connected(sid)
+
+    def get_health_data(self) -> Dict[str, Any]:
+        """Thread-safe snapshot of active sessions and connected device counts for /health."""
+        with self.lock:
+            self._prune_disconnected_clients_locked()
+            session_names = list(self.sessions.keys())
+            session_details = {
+                sid: {'client_count': len(set(self.room_clients.get(sid, {}).values()))}
+                for sid in session_names
+            }
+            waiting_rooms = {
+                room_id: len(set(clients.values()))
+                for room_id, clients in self.room_clients.items()
+                if room_id not in self.sessions and clients
+            }
+            all_client_ids = set()
+            for clients in self.room_clients.values():
+                all_client_ids.update(clients.values())
+            return {
+                'active_sessions': len(session_names),
+                'session_names': session_names,
+                'session_details': session_details,
+                'waiting_rooms': waiting_rooms,
+                'total_connected_devices': len(all_client_ids),
+            }
     
     def create_session(self, session_id: str, use_local_audio: bool = False,
                       testing_mode: bool = False, language_b: Optional[str] = None) -> bool:
@@ -1092,7 +1236,6 @@ class SessionManager:
                     'testing_mode': testing_mode,
                     'language_b': language_b,
                     'created_at': datetime.now(),
-                    'client_count': 0
                 }
                 
                 # Setup local audio capture if requested
@@ -1106,11 +1249,21 @@ class SessionManager:
                 
                 self.sessions[session_id] = session
                 logger.info(f"Session '{session_id}' created (local_audio={use_local_audio}, testing={testing_mode})")
-                return True
                 
             except Exception as e:
                 logger.error(f"Failed to create session '{session_id}': {e}", exc_info=True)
                 return False
+
+        # Notify any clients already waiting in this room so they can sync language/audio state
+        try:
+            self.socketio.emit('session_started', {
+                'session_id': session_id,
+                'language_b': language_b
+            }, room=session_id)
+        except Exception as e:
+            logger.error(f"Error broadcasting session_started: {e}")
+
+        return True
     
     def stop_session(self, session_id: str) -> bool:
         """
@@ -1152,11 +1305,13 @@ class SessionManager:
     
     def get_session(self, session_id: str) -> Optional[Dict[str, Any]]:
         """Get session by ID"""
-        return self.sessions.get(session_id)
+        with self.lock:
+            return self.sessions.get(session_id)
     
     def get_all_sessions(self) -> Dict[str, Any]:
         """Get summary of all active sessions"""
         with self.lock:
+            self._prune_disconnected_clients_locked()
             return {
                 sid: {
                     'session_id': s['session_id'],
@@ -1164,28 +1319,19 @@ class SessionManager:
                     'testing_mode': s['testing_mode'],
                     'language_b': s.get('language_b', Config.LANGUAGE_B),
                     'created_at': s['created_at'].isoformat(),
-                    'client_count': s['client_count']
+                    'client_count': len(set(self.room_clients.get(sid, {}).values()))
                 }
                 for sid, s in self.sessions.items()
             }
-    
-    def increment_client_count(self, session_id: str):
-        """Increment connected client count for a session"""
-        if session_id in self.sessions:
-            self.sessions[session_id]['client_count'] += 1
-    
-    def decrement_client_count(self, session_id: str):
-        """Decrement connected client count for a session"""
-        if session_id in self.sessions:
-            self.sessions[session_id]['client_count'] = max(0, self.sessions[session_id]['client_count'] - 1)
 
     def purge_expired_sessions(self):
         """Stop any sessions older than MAX_SESSION_HOURS (called by background monitor)."""
         cutoff = datetime.now() - timedelta(hours=Config.MAX_SESSION_HOURS)
-        expired = [
-            sid for sid, s in list(self.sessions.items())
-            if s['created_at'] < cutoff
-        ]
+        with self.lock:
+            expired = [
+                sid for sid, s in self.sessions.items()
+                if s['created_at'] < cutoff
+            ]
         for sid in expired:
             logger.warning(f"Session '{sid}' exceeded {Config.MAX_SESSION_HOURS}h max age — auto-stopping")
             self.stop_session(sid)
@@ -1270,6 +1416,8 @@ socketio = SocketIO(
     app,
     cors_allowed_origins="*",
     async_mode='threading',
+    ping_interval=10,
+    ping_timeout=10,
     logger=Config.DEBUG,
     engineio_logger=Config.DEBUG
 )
@@ -1407,15 +1555,14 @@ def config_endpoint():
 @app.route('/health')
 def health():
     """Health check endpoint"""
-    session_details = {
-        sid: {'client_count': s['client_count']}
-        for sid, s in session_manager.sessions.items()
-    }
+    health_data = session_manager.get_health_data()
     return jsonify({
         'status': 'healthy',
-        'active_sessions': len(session_manager.sessions),
-        'session_names': list(session_manager.sessions.keys()),
-        'session_details': session_details,
+        'active_sessions': health_data['active_sessions'],
+        'session_names': health_data['session_names'],
+        'session_details': health_data['session_details'],
+        'waiting_rooms': health_data['waiting_rooms'],
+        'total_connected_devices': health_data['total_connected_devices'],
         'language_b': Config.LANGUAGE_B,
         'testing_mode': Config.TESTING_MODE,
         'soniox_enabled': Config.SONIOX_ENABLED
@@ -1438,25 +1585,44 @@ def handle_disconnect():
     sid = request.sid
     logger.info(f"Client disconnected: {sid}")
     try:
-        # rooms() returns the rooms this SID was in at disconnect time.
-        # Every client also has a default room equal to its own SID; skip that one.
-        for room in list(socketio.server.rooms(sid, '/')):
-            if room == sid or ':tts:' in room:
-                continue
+        tracked_rooms = set(session_manager.remove_client(sid))
+        socketio_rooms = {
+            room for room in socketio.server.rooms(sid, '/')
+            if room != sid and ':tts:' not in room
+        }
+        for room in tracked_rooms | socketio_rooms:
             session = session_manager.get_session(room)
             if session:
                 session['soniox_client'].remove_audio_listener(sid)
-            if room != sid:
-                session_manager.decrement_client_count(room)
     except Exception as e:
         logger.error(f"Error handling disconnect cleanup for {sid}: {e}")
+
+@socketio.on('client_ping')
+def handle_client_ping(data=None):
+    """Lightweight application-level health check for zombie-socket detection."""
+    data = data or {}
+    session_id = data.get('session_id')
+    in_session = False
+    session_active = False
+    if session_id:
+        in_session = (
+            session_id in socketio.server.rooms(request.sid, '/')
+            and session_manager.is_client_in_session(request.sid, session_id)
+        )
+        session_active = session_manager.get_session(session_id) is not None
+    return {
+        'ok': True,
+        'in_session': in_session,
+        'session_active': session_active
+    }
 
 @socketio.on('join_session')
 def handle_join_session(data):
     """
     Client requests to join a specific session room.
-    Data: { "session_id": "main" }
+    Data: { "session_id": "main", "client_id": "..." }
     """
+    data = data or {}
     session_id = data.get('session_id', 'main')
 
     if session_id == 'council':
@@ -1475,25 +1641,36 @@ def handle_join_session(data):
             })
             return
     
+    # Leave any other session rooms this socket was previously in
+    client_id = data.get('client_id')
+    previous_sessions = session_manager.add_client(session_id, request.sid, client_id=client_id)
+    for old_session_id in previous_sessions:
+        old_session = session_manager.get_session(old_session_id)
+        if old_session:
+            old_lang = old_session['soniox_client'].remove_audio_listener(request.sid)
+            if old_lang:
+                leave_room(old_session['soniox_client'].audio_listener_room(old_session_id, old_lang))
+        leave_room(old_session_id)
+
     # Join the session room
     join_room(session_id)
-    session_manager.increment_client_count(session_id)
     session = session_manager.get_session(session_id)
     language_b = session.get('language_b', Config.LANGUAGE_B) if session else Config.LANGUAGE_B
     audio_enabled = bool(data.get('audio_enabled'))
     preferred_language = data.get('preferred_language')
+    target_language = preferred_language if audio_enabled else None
     audio_listening = False
     if session:
         soniox_client = session['soniox_client']
         valid, previous_language = soniox_client.set_audio_listener(
             request.sid,
-            preferred_language if audio_enabled else None
+            target_language
         )
         if valid:
-            if previous_language and previous_language != preferred_language:
+            if previous_language and previous_language != target_language:
                 leave_room(soniox_client.audio_listener_room(session_id, previous_language))
-            if audio_enabled and preferred_language in (Config.LANGUAGE_A, language_b):
-                join_room(soniox_client.audio_listener_room(session_id, preferred_language))
+            if target_language and target_language in (Config.LANGUAGE_A, language_b):
+                join_room(soniox_client.audio_listener_room(session_id, target_language))
                 audio_listening = True
     
     logger.info(f"Client {request.sid} joined session '{session_id}'")
@@ -1503,12 +1680,14 @@ def handle_join_session(data):
         'session_id': session_id,
         'language_b': language_b,
         'audio_listening': audio_listening,
+        'session_active': session is not None,
         'message': f"Joined session '{session_id}'"
     })
 
 @socketio.on('set_audio_subscription')
 def handle_set_audio_subscription(data):
     """Update a joined socket's translated-audio preference and language."""
+    data = data or {}
     session_id = data.get('session_id')
     if not session_id or session_id not in socketio.server.rooms(request.sid, '/'):
         emit('audio_subscription_response', {
@@ -1558,6 +1737,7 @@ def handle_leave_session(data):
     Client leaves a session room.
     Data: { "session_id": "main" }
     """
+    data = data or {}
     session_id = data.get('session_id', 'main')
 
     session = session_manager.get_session(session_id)
@@ -1567,7 +1747,7 @@ def handle_leave_session(data):
             leave_room(session['soniox_client'].audio_listener_room(session_id, previous_language))
     
     leave_room(session_id)
-    session_manager.decrement_client_count(session_id)
+    session_manager.remove_client(request.sid, session_id)
     
     logger.info(f"Client {request.sid} left session '{session_id}'")
     
