@@ -625,8 +625,17 @@
         let pingInFlight = false;
         let audioContext = null;
         let audioProcessor = null;
-        let audioBuffer = [];
+        let audioChunks = [];
+        let audioChunkHead = 0;
+        let audioReadPos = 0;
+        let audioBufferedSamples = 0;
+        let audioSourceSampleRate = 24000;
+        let audioSilenceRun = 0;
+        let audioFadeInRemaining = 0;
+        let audioFadeInTotal = 0;
         let audioEnabled = false;
+        const MAX_AUDIO_BUFFER_SECONDS = 14;
+        const TRIM_AUDIO_TARGET_SECONDS = 4;
 
         const clientId = (() => {
             const key = 'church_translation_client_id_personal';
@@ -725,6 +734,83 @@
             });
         });
 
+        function getAudioSampleAtOffset(intOffset) {
+            if (audioChunkHead >= audioChunks.length) return 0;
+            let chunkIndex = audioChunkHead;
+            let sampleIndex = Math.floor(audioReadPos) + intOffset;
+            while (chunkIndex < audioChunks.length) {
+                const chunk = audioChunks[chunkIndex];
+                if (sampleIndex < chunk.length) {
+                    return chunk[sampleIndex];
+                }
+                sampleIndex -= chunk.length;
+                chunkIndex++;
+            }
+            return 0;
+        }
+
+        function advanceAudioReadPos(step) {
+            if (audioChunkHead >= audioChunks.length) return;
+            const prevInt = Math.floor(audioReadPos);
+            audioReadPos += step;
+            const consumed = Math.floor(audioReadPos) - prevInt;
+
+            while (audioChunkHead < audioChunks.length && audioReadPos >= audioChunks[audioChunkHead].length) {
+                audioReadPos -= audioChunks[audioChunkHead].length;
+                audioChunkHead++;
+            }
+
+            audioBufferedSamples = Math.max(0, audioBufferedSamples - consumed);
+
+            if (audioChunkHead >= audioChunks.length) {
+                audioChunks = [];
+                audioChunkHead = 0;
+                audioReadPos = 0;
+                audioBufferedSamples = 0;
+            } else if (audioChunkHead >= 32) {
+                audioChunks = audioChunks.slice(audioChunkHead);
+                audioChunkHead = 0;
+            }
+        }
+
+        function trimAudioBacklogIfNeeded() {
+            const maxSamples = Math.floor(MAX_AUDIO_BUFFER_SECONDS * audioSourceSampleRate);
+            if (audioBufferedSamples <= maxSamples) return;
+
+            const targetSamples = Math.floor(TRIM_AUDIO_TARGET_SECONDS * audioSourceSampleRate);
+            let toDrop = audioBufferedSamples - targetSamples;
+
+            while (audioChunkHead < audioChunks.length && toDrop > 0) {
+                const headChunk = audioChunks[audioChunkHead];
+                const remainingInHead = headChunk.length - Math.floor(audioReadPos);
+                if (toDrop >= remainingInHead) {
+                    toDrop -= remainingInHead;
+                    audioBufferedSamples -= remainingInHead;
+                    audioChunkHead++;
+                    audioReadPos = 0;
+                } else {
+                    audioReadPos += toDrop;
+                    audioBufferedSamples -= toDrop;
+                    toDrop = 0;
+                }
+            }
+
+            if (audioChunkHead >= audioChunks.length) {
+                audioChunks = [];
+                audioChunkHead = 0;
+                audioReadPos = 0;
+                audioBufferedSamples = 0;
+            } else if (audioChunkHead >= 16) {
+                audioChunks = audioChunks.slice(audioChunkHead);
+                audioChunkHead = 0;
+            }
+
+            const outRate = audioContext ? audioContext.sampleRate : 24000;
+            audioFadeInTotal = Math.max(1, Math.floor(outRate * 0.01));
+            audioFadeInRemaining = audioFadeInTotal;
+            audioSilenceRun = 0;
+        }
+
         async function toggleAudio() {
             if (audioEnabled) {
                 stopAudio();
@@ -737,8 +823,56 @@
                     audioProcessor = audioContext.createScriptProcessor(4096, 1, 1);
                     audioProcessor.onaudioprocess = (event) => {
                         const output = event.outputBuffer.getChannelData(0);
+                        if (audioBufferedSamples <= 0 || audioChunkHead >= audioChunks.length) {
+                            output.fill(0);
+                            audioSilenceRun = 0;
+                            return;
+                        }
+
+                        const outRate = audioContext ? audioContext.sampleRate : 24000;
+                        const bufferedSec = audioBufferedSamples / audioSourceSampleRate;
+
+                        // Gentle client-side catch-up rate (complements Soniox native speed up to 1.3x)
+                        let catchupRate = 1.0;
+                        if (bufferedSec > 6.0) {
+                            catchupRate = Math.min(1.15, 1.08 + ((bufferedSec - 6.0) / 6.0) * 0.07);
+                        } else if (bufferedSec > 2.5) {
+                            catchupRate = 1.0 + ((bufferedSec - 2.5) / 3.5) * 0.08;
+                        }
+
+                        const baseStep = (audioSourceSampleRate / outRate) * catchupRate;
+                        const silenceThresholdSamples = Math.floor(audioSourceSampleRate * 0.08);
+                        const compressSilence = bufferedSec > 3.0;
+
                         for (let index = 0; index < output.length; index++) {
-                            output[index] = audioBuffer.length ? audioBuffer.shift() : 0;
+                            if (audioChunkHead >= audioChunks.length || audioBufferedSamples <= 0) {
+                                output[index] = 0;
+                                continue;
+                            }
+
+                            const s0 = getAudioSampleAtOffset(0);
+                            const s1 = getAudioSampleAtOffset(1);
+                            const frac = audioReadPos - Math.floor(audioReadPos);
+                            let sample = s0 + (s1 - s0) * frac;
+
+                            if (audioFadeInRemaining > 0 && audioFadeInTotal > 0) {
+                                const gain = (audioFadeInTotal - audioFadeInRemaining) / audioFadeInTotal;
+                                sample *= gain;
+                                audioFadeInRemaining--;
+                            }
+
+                            output[index] = sample;
+
+                            if (Math.abs(sample) < 0.008) {
+                                audioSilenceRun++;
+                            } else {
+                                audioSilenceRun = 0;
+                            }
+
+                            const step = (compressSilence && audioSilenceRun > silenceThresholdSamples)
+                                ? baseStep * 2.0
+                                : baseStep;
+                            advanceAudioReadPos(step);
                         }
                     };
                     audioProcessor.connect(audioContext.destination);
@@ -762,7 +896,12 @@
         }
 
         function clearAudioBuffer() {
-            audioBuffer = [];
+            audioChunks = [];
+            audioChunkHead = 0;
+            audioReadPos = 0;
+            audioBufferedSamples = 0;
+            audioSilenceRun = 0;
+            audioFadeInRemaining = 0;
         }
 
         function stopAudio() {
@@ -800,13 +939,28 @@
                 return;
             }
 
-            const bytes = data.audio instanceof ArrayBuffer
+            if (data.sample_rate && Number.isFinite(data.sample_rate) && data.sample_rate > 0) {
+                audioSourceSampleRate = data.sample_rate;
+            }
+
+            const rawBytes = data.audio instanceof ArrayBuffer
                 ? new Uint8Array(data.audio)
                 : new Uint8Array(data.audio.buffer || data.audio);
-            const samples = new Int16Array(bytes.buffer, bytes.byteOffset, Math.floor(bytes.byteLength / 2));
-            for (let index = 0; index < samples.length; index++) {
-                audioBuffer.push(samples[index] / 32768);
+            const sampleCount = Math.floor(rawBytes.byteLength / 2);
+            if (sampleCount <= 0) return;
+
+            const alignedBytes = (rawBytes.byteOffset % 2 === 0)
+                ? rawBytes
+                : rawBytes.slice();
+            const samples = new Int16Array(alignedBytes.buffer, alignedBytes.byteOffset, sampleCount);
+            const floatChunk = new Float32Array(sampleCount);
+            for (let index = 0; index < sampleCount; index++) {
+                floatChunk[index] = samples[index] / 32768;
             }
+
+            audioChunks.push(floatChunk);
+            audioBufferedSamples += sampleCount;
+            trimAudioBacklogIfNeeded();
         }
 
         function connectToSession() {

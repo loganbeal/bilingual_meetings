@@ -541,19 +541,37 @@
                     if (!isStreaming) return;
 
                     const inputData = event.inputBuffer.getChannelData(0);
+                    const targetRate = 16000;
+                    const actualRate = audioContext.sampleRate || targetRate;
 
-                    // Convert Float32Array to Int16Array (PCM)
-                    const pcmData = new Int16Array(inputData.length);
-                    for (let i = 0; i < inputData.length; i++) {
-                        const s = Math.max(-1, Math.min(1, inputData[i]));
-                        pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                    // Convert Float32Array to 16kHz Int16Array (PCM), resampling if browser ignored 16kHz
+                    let pcmData;
+                    if (actualRate === targetRate) {
+                        pcmData = new Int16Array(inputData.length);
+                        for (let i = 0; i < inputData.length; i++) {
+                            const s = Math.max(-1, Math.min(1, inputData[i]));
+                            pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                        }
+                    } else {
+                        const ratio = actualRate / targetRate;
+                        const outLen = Math.max(1, Math.floor(inputData.length / ratio));
+                        pcmData = new Int16Array(outLen);
+                        for (let i = 0; i < outLen; i++) {
+                            const pos = i * ratio;
+                            const idx = Math.floor(pos);
+                            const frac = pos - idx;
+                            const s0 = inputData[idx] || 0;
+                            const s1 = inputData[Math.min(idx + 1, inputData.length - 1)] || 0;
+                            const s = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac));
+                            pcmData[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                        }
                     }
 
-                    // Send to server
+                    // Send raw binary PCM to server (far smaller and faster than JSON arrays)
                     if (socket && socket.connected) {
                         socket.emit('stream_audio', {
                             session_id: currentSessionId,
-                            audio: Array.from(new Uint8Array(pcmData.buffer))
+                            audio: pcmData.buffer
                         });
 
                         bytesSent += pcmData.buffer.byteLength;
@@ -630,7 +648,10 @@
                 socket.emit('stop_session', {
                     session_id: currentSessionId
                 });
+                socket.removeAllListeners();
+                if (socket.io) socket.io.off();
                 socket.disconnect();
+                socket = null;
             }
 
             // Reset UI
@@ -651,33 +672,60 @@
         function initializeSocket() {
             return new Promise((resolve, reject) => {
                 console.log('Connecting to server...');
+                let settled = false;
+
+                if (socket) {
+                    socket.removeAllListeners();
+                    if (socket.io) socket.io.off();
+                    socket.disconnect();
+                    socket = null;
+                }
 
                 socket = io({
-                    transports: ['websocket', 'polling'],
+                    transports: ['polling', 'websocket'],
+                    upgrade: true,
+                    forceNew: true,
                     reconnection: true,
+                    reconnectionAttempts: Infinity,
                     reconnectionDelay: 1000,
-                    reconnectionAttempts: 5
+                    reconnectionDelayMax: 5000,
+                    timeout: 10000
                 });
 
                 socket.on('connect', () => {
                     console.log('Connected to server');
                     isConnected = true;
+                    connectionStatus.classList.remove('error');
                     connectionStatus.classList.add('active');
                     connectionText.textContent = 'Connected';
-                    resolve();
+                    if (!settled) {
+                        settled = true;
+                        resolve();
+                    }
                 });
 
-                socket.on('disconnect', () => {
-                    console.log('Disconnected from server');
+                socket.on('disconnect', (reason) => {
+                    console.log('Disconnected from server:', reason);
                     isConnected = false;
                     connectionStatus.classList.remove('active');
                     connectionStatus.classList.add('error');
-                    connectionText.textContent = 'Disconnected';
+                    connectionText.textContent = 'Reconnecting...';
+                    if (reason === 'io server disconnect' && socket) {
+                        setTimeout(() => {
+                            if (socket && !socket.connected) socket.connect();
+                        }, 1000);
+                    }
                 });
 
                 socket.on('connect_error', (error) => {
                     console.error('Connection error:', error);
-                    reject(error);
+                    connectionStatus.classList.remove('active');
+                    connectionStatus.classList.add('error');
+                    connectionText.textContent = 'Reconnecting...';
+                    if (!settled) {
+                        settled = true;
+                        reject(error);
+                    }
                 });
             });
         }

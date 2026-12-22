@@ -97,6 +97,25 @@ class Config:
     SUPPORTED_LANGUAGES = ['zh', 'en', 'fr', 'it', 'ko', 'pt', 'es', 'vi','nl']
 
 
+_VULGARITY_EN_RE = re.compile(
+    r'\b(fuck|shit|damn|bastard|penis|ass|bitch|dick|piss)\b',
+    re.IGNORECASE,
+)
+_VULGARITY_ES_RE = re.compile(
+    r'\b(joder|mierda|maldita sea|cabron|pene|culo|perra|polla|meada)\b',
+    re.IGNORECASE,
+)
+
+
+def _clean_translation_text(text: str) -> str:
+    """Clean spacing and filter profanity using precompiled regexes."""
+    if not text:
+        return text
+    text = _VULGARITY_EN_RE.sub('#$%!', text)
+    text = _VULGARITY_ES_RE.sub('#$%!', text)
+    return text.strip()
+
+
 # ============================================================================
 # SONIOX CLIENT (Real-Time Translation)
 # ============================================================================
@@ -107,6 +126,12 @@ class SonioxClient:
     Handles audio streaming, receives translations, and broadcasts to clients.
     """
     
+    # Real-time buffer sizing: 125 chunks * 1024 samples / 16kHz ~= 8 seconds max
+    AUDIO_QUEUE_MAXSIZE = 125
+    TTS_QUEUE_MAXSIZE = 12
+    TTS_MAX_UTTERANCE_AGE_S = 15.0
+    TTS_COALESCE_MAX_CHARS = 350
+
     def __init__(self, session_id: str, socketio_instance, testing_mode: bool = False,
                  language_b: str = 'es'):
         """
@@ -123,12 +148,20 @@ class SonioxClient:
         self.testing_mode = testing_mode
         self.language_b = language_b
         
-        # Thread-safe audio queue
-        self.audio_queue = queue.Queue(maxsize=1000)
-        self.tts_queue = queue.Queue(maxsize=100)
+        # Thread-safe audio & TTS queues (sized for low-latency real-time streaming)
+        self.audio_queue = queue.Queue(maxsize=self.AUDIO_QUEUE_MAXSIZE)
+        self.tts_queue = queue.Queue(maxsize=self.TTS_QUEUE_MAXSIZE)
         self._audio_listeners = {}
         self._audio_listener_generations = defaultdict(int)
         self._audio_listener_lock = threading.Lock()
+
+        # TTS adaptive pacing state (tracks estimated playback end time per target language)
+        self._tts_playback_until = defaultdict(float)
+        self._tts_pacing_lock = threading.Lock()
+        self._tts_supports_reduce_silence = True
+
+        # Optional reference to local AudioCapture for watchdog self-healing
+        self.audio_capture = None
         
         # Control flags
         self.is_active = False
@@ -140,9 +173,12 @@ class SonioxClient:
         self._watchdog_timer: Optional[threading.Timer] = None
         self._tts_utterance_id = 0
         
-        # Statistics
+        # Statistics & rate-limited warning tracking
         self.bytes_sent = 0
         self.results_received = 0
+        self._dropped_audio_chunks = 0
+        self._last_drop_log_time = 0.0
+        self._last_capture_overflow_count = 0
         
         logger.info(f"[{self.session_id}] SonioxClient initialized (testing_mode={testing_mode}, language_b={language_b})")
     
@@ -181,7 +217,11 @@ class SonioxClient:
         try:
             self.tts_queue.put_nowait(None)
         except queue.Full:
-            pass
+            try:
+                self.tts_queue.get_nowait()
+                self.tts_queue.put_nowait(None)
+            except (queue.Empty, queue.Full):
+                pass
 
         # Cancel watchdog so it doesn't try to restart us after we stop
         if self._watchdog_timer:
@@ -196,9 +236,9 @@ class SonioxClient:
         logger.info(f"[{self.session_id}] Stopped. Stats: {self.bytes_sent} bytes sent, {self.results_received} results received")
 
     # -----------------------------------------------------------------------
-    # Watchdog — detects dead worker thread and restarts it
+    # Watchdog — detects dead STT/TTS threads or stalled local audio capture
     # -----------------------------------------------------------------------
-    def _schedule_watchdog(self, interval: int = 30):
+    def _schedule_watchdog(self, interval: int = 15):
         """Schedule a watchdog check after `interval` seconds."""
         if self.should_stop.is_set():
             return
@@ -207,43 +247,96 @@ class SonioxClient:
         self._watchdog_timer.start()
 
     def _watchdog_check(self):
-        """Restart the worker thread if it died unexpectedly."""
+        """Restart dead worker threads or stalled local AudioCapture automatically."""
         if self.should_stop.is_set():
             return
-        if self.worker_thread and not self.worker_thread.is_alive():
-            logger.warning(f"[{self.session_id}] Worker thread died unexpectedly — restarting")
-            self._broadcast_error("Translation worker restarting after unexpected failure")
-            # Re-spawn the right worker
-            if self.testing_mode:
-                self.worker_thread = threading.Thread(
-                    target=self._testing_worker, daemon=True,
-                    name=f"soniox-test-{self.session_id}")
-            else:
-                self.worker_thread = threading.Thread(
-                    target=self._soniox_worker, daemon=True,
-                    name=f"soniox-worker-{self.session_id}")
-            self.worker_thread.start()
-            logger.info(f"[{self.session_id}] Worker thread restarted by watchdog")
+        try:
+            if self.worker_thread and not self.worker_thread.is_alive():
+                logger.warning(f"[{self.session_id}] Worker thread died unexpectedly — restarting")
+                self._broadcast_error("Translation worker restarting after unexpected failure")
+                if self.testing_mode:
+                    self.worker_thread = threading.Thread(
+                        target=self._testing_worker, daemon=True,
+                        name=f"soniox-test-{self.session_id}")
+                else:
+                    self.worker_thread = threading.Thread(
+                        target=self._soniox_worker, daemon=True,
+                        name=f"soniox-worker-{self.session_id}")
+                self.worker_thread.start()
+                logger.info(f"[{self.session_id}] Worker thread restarted by watchdog")
+
+            if (not self.testing_mode and Config.TTS_ENABLED and Config.SONIOX_ENABLED
+                    and self.tts_thread and not self.tts_thread.is_alive()):
+                logger.warning(f"[{self.session_id}] TTS thread died unexpectedly — restarting")
+                self.tts_thread = threading.Thread(
+                    target=self._tts_worker, daemon=True,
+                    name=f"soniox-tts-{self.session_id}")
+                self.tts_thread.start()
+                logger.info(f"[{self.session_id}] TTS thread restarted by watchdog")
+
+            if self.audio_capture is not None:
+                overflow_delta = self.audio_capture.overflow_count - self._last_capture_overflow_count
+                if overflow_delta > 0:
+                    self._last_capture_overflow_count = self.audio_capture.overflow_count
+                    logger.warning(
+                        f"[{self.session_id}] Local audio input reported {overflow_delta} buffer overflow(s)"
+                    )
+                if not self.audio_capture.is_healthy():
+                    logger.warning(f"[{self.session_id}] Local audio capture stalled — restarting capture stream")
+                    self._drain_audio_queue(keep_latest=0)
+                    if not self.audio_capture.restart():
+                        logger.error(f"[{self.session_id}] Local audio capture restart failed; will retry on next watchdog tick")
+        except Exception as exc:
+            logger.error(f"[{self.session_id}] Watchdog error: {exc}", exc_info=True)
         # Re-schedule the next check
         self._schedule_watchdog()
+
+    def _drain_audio_queue(self, keep_latest: int = 0) -> int:
+        """
+        Discard stale buffered audio chunks (optionally preserving the newest `keep_latest`
+        chunks) so Soniox reconnects resume live instead of bursting old audio.
+        """
+        drained = []
+        while True:
+            try:
+                drained.append(self.audio_queue.get_nowait())
+            except queue.Empty:
+                break
+        if keep_latest > 0 and drained:
+            for chunk in drained[-keep_latest:]:
+                try:
+                    self.audio_queue.put_nowait(chunk)
+                except queue.Full:
+                    break
+            return max(0, len(drained) - keep_latest)
+        return len(drained)
     
     def add_audio(self, audio_chunk: bytes):
         """
-        Add audio chunk to processing queue (thread-safe).
+        Add audio chunk to processing queue (thread-safe, non-blocking).
         
         Args:
             audio_chunk: Raw audio bytes (16kHz, 16-bit PCM)
         """
         try:
-            # If the queue is full, we must be lagging. Discard oldest chunk.
             self.audio_queue.put_nowait(audio_chunk)
         except queue.Full:
+            # Queue is full (e.g. during brief reconnect). Discard oldest chunk.
             try:
                 self.audio_queue.get_nowait()
-                self.audio_queue.put_nowait(audio_chunk)
-                logger.warning(f"[{self.session_id}] Audio queue full, dropping oldest chunk")
             except queue.Empty:
                 pass
+            try:
+                self.audio_queue.put_nowait(audio_chunk)
+            except queue.Full:
+                pass
+            self._dropped_audio_chunks += 1
+            now = time.monotonic()
+            if now - self._last_drop_log_time >= 10.0:
+                self._last_drop_log_time = now
+                dropped = self._dropped_audio_chunks
+                self._dropped_audio_chunks = 0
+                logger.warning(f"[{self.session_id}] Audio queue full, dropped {dropped} oldest chunk(s)")
     
     def _testing_worker(self):
         """
@@ -340,15 +433,18 @@ class SonioxClient:
             return
 
         self._tts_utterance_id += 1
-        item = (self._tts_utterance_id, target_language, translated_text, generation)
+        item = (self._tts_utterance_id, target_language, translated_text, generation, time.monotonic())
         try:
             self.tts_queue.put_nowait(item)
         except queue.Full:
             try:
                 self.tts_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
                 self.tts_queue.put_nowait(item)
                 logger.warning(f"[{self.session_id}] TTS queue full, dropping oldest utterance")
-            except queue.Empty:
+            except queue.Full:
                 pass
 
     @staticmethod
@@ -360,6 +456,7 @@ class SonioxClient:
         if target_language not in (None, Config.LANGUAGE_A, self.language_b):
             return False, None
 
+        reset_languages = []
         with self._audio_listener_lock:
             previous_language = self._audio_listeners.get(socket_id)
             if previous_language == target_language:
@@ -378,8 +475,15 @@ class SonioxClient:
                 current_count = sum(value == language for value in self._audio_listeners.values())
                 if (previous_count == 0) != (current_count == 0):
                     self._audio_listener_generations[language] += 1
+                if current_count == 0:
+                    reset_languages.append(language)
 
-            return True, previous_language
+        if reset_languages:
+            with self._tts_pacing_lock:
+                for language in reset_languages:
+                    self._tts_playback_until[language] = 0.0
+
+        return True, previous_language
 
     def remove_audio_listener(self, socket_id: str):
         _, previous_language = self.set_audio_listener(socket_id, None)
@@ -391,7 +495,9 @@ class SonioxClient:
             for _, language in listeners:
                 self._audio_listener_generations[language] += 1
             self._audio_listeners.clear()
-            return listeners
+        with self._tts_pacing_lock:
+            self._tts_playback_until.clear()
+        return listeners
 
     def audio_listener_state(self, target_language: str):
         with self._audio_listener_lock:
@@ -399,9 +505,124 @@ class SonioxClient:
             generation = self._audio_listener_generations[target_language]
             return count, generation
 
+    def total_audio_listeners(self) -> int:
+        with self._audio_listener_lock:
+            return len(self._audio_listeners)
+
     def has_current_audio_listener(self, target_language: str, generation: int) -> bool:
         count, current_generation = self.audio_listener_state(target_language)
         return count > 0 and current_generation == generation
+
+    def _compute_tts_pacing(self, target_language: str, queued_at: float, pending_count: int = 0):
+        """
+        Choose adaptive Soniox TTS speaking speed (1.0 - 1.3) and silence reduction
+        based on estimated listener playback backlog, utterance age, and queue depth.
+        """
+        now = time.monotonic()
+        with self._tts_pacing_lock:
+            playback_backlog_s = max(0.0, self._tts_playback_until[target_language] - now)
+        utterance_age_s = max(0.0, now - queued_at)
+        effective_lag_s = playback_backlog_s + utterance_age_s + (pending_count * 1.0)
+
+        if effective_lag_s >= 8.0:
+            return 1.3, True
+        if effective_lag_s >= 4.5:
+            return 1.2, True
+        if effective_lag_s >= 2.0:
+            return 1.1, False
+        return 1.0, False
+
+    def _record_tts_audio_duration(self, target_language: str, pcm_byte_count: int):
+        """Advance estimated listener playback end time for `target_language`."""
+        if pcm_byte_count <= 0:
+            return
+        # pcm_s16le mono => 2 bytes per sample
+        duration_s = pcm_byte_count / float(Config.TTS_SAMPLE_RATE * 2)
+        now = time.monotonic()
+        with self._tts_pacing_lock:
+            current_end = self._tts_playback_until[target_language]
+            self._tts_playback_until[target_language] = max(now, current_end) + duration_s
+
+    def _drain_stale_tts_queue(self, deferred_items: list):
+        """Discard utterances older than TTS_MAX_UTTERANCE_AGE_S so TTS stays near-live."""
+        now = time.monotonic()
+        kept = []
+        dropped = 0
+        for item in deferred_items:
+            if item is None:
+                kept.append(item)
+                continue
+            if now - item[4] <= self.TTS_MAX_UTTERANCE_AGE_S:
+                kept.append(item)
+            else:
+                dropped += 1
+        deferred_items[:] = kept
+
+        requeue = []
+        while True:
+            try:
+                item = self.tts_queue.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                requeue.append(None)
+                break
+            if now - item[4] <= self.TTS_MAX_UTTERANCE_AGE_S:
+                requeue.append(item)
+            else:
+                dropped += 1
+        for item in requeue:
+            try:
+                self.tts_queue.put_nowait(item)
+            except queue.Full:
+                break
+        if dropped:
+            logger.warning(f"[{self.session_id}] Dropped {dropped} stale TTS utterance(s) to stay live")
+
+    def _coalesce_tts_item(self, first_item, deferred_items: list):
+        """
+        Merge consecutive queued utterances for the same language and listener generation
+        to reduce stream setup overhead and keep fast speakers caught up.
+        """
+        utterance_id, target_language, text, generation, queued_at = first_item
+        parts = [text.strip()]
+        total_len = len(parts[0])
+        now = time.monotonic()
+
+        while total_len < self.TTS_COALESCE_MAX_CHARS:
+            if deferred_items:
+                next_item = deferred_items.pop(0)
+            else:
+                try:
+                    next_item = self.tts_queue.get_nowait()
+                except queue.Empty:
+                    break
+
+            if next_item is None:
+                deferred_items.insert(0, None)
+                break
+
+            next_id, next_lang, next_text, next_gen, next_queued_at = next_item
+            if now - next_queued_at > self.TTS_MAX_UTTERANCE_AGE_S:
+                continue
+            if next_lang != target_language or next_gen != generation:
+                deferred_items.insert(0, next_item)
+                break
+
+            cleaned = next_text.strip()
+            if not cleaned:
+                continue
+            if total_len + 1 + len(cleaned) > self.TTS_COALESCE_MAX_CHARS:
+                deferred_items.insert(0, next_item)
+                break
+
+            parts.append(cleaned)
+            total_len += 1 + len(cleaned)
+            utterance_id = next_id
+            # Track the newest timestamp's age while keeping lag awareness
+            queued_at = min(queued_at, next_queued_at)
+
+        return (utterance_id, target_language, " ".join(parts), generation, queued_at)
 
     def _tts_worker(self):
         """Synthesize finalized translations and broadcast binary audio chunks."""
@@ -414,30 +635,77 @@ class SonioxClient:
 
         tts_url = "wss://tts-rt.soniox.com/tts-websocket"
         auth_headers = {'Authorization': f'Bearer {Config.SONIOX_API_KEY}'}
+        deferred_items = []
+        backoff = 1.0
+
+        def next_item(timeout: float):
+            if deferred_items:
+                return deferred_items.pop(0)
+            return self.tts_queue.get(timeout=timeout)
 
         while not self.should_stop.is_set():
+            # Wait for an actual utterance before opening a Soniox TTS WebSocket
+            pending_first = None
+            while not self.should_stop.is_set() and pending_first is None:
+                try:
+                    candidate = next_item(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if candidate is None:
+                    return
+                _, target_language, _, generation, queued_at = candidate
+                if not self.has_current_audio_listener(target_language, generation):
+                    continue
+                if time.monotonic() - queued_at > self.TTS_MAX_UTTERANCE_AGE_S:
+                    continue
+                pending_first = candidate
+
+            if self.should_stop.is_set() or pending_first is None:
+                return
+
             try:
                 with connect(
                     tts_url,
                     additional_headers=auth_headers,
                     open_timeout=10,
-                    close_timeout=5
+                    close_timeout=5,
+                    ping_interval=20,
+                    ping_timeout=15,
                 ) as ws:
-                    last_keepalive = time.monotonic()
-                    while not self.should_stop.is_set():
-                        try:
-                            item = self.tts_queue.get(timeout=0.5)
-                        except queue.Empty:
-                            if time.monotonic() - last_keepalive >= 20:
-                                ws.send(json.dumps({'keep_alive': True}))
-                                last_keepalive = time.monotonic()
-                            continue
-                        if item is None:
-                            return
+                    backoff = 1.0
+                    last_activity = time.monotonic()
+                    last_keepalive = last_activity
+                    item = pending_first
 
-                        utterance_id, target_language, text, generation = item
+                    while not self.should_stop.is_set():
+                        if item is None:
+                            try:
+                                item = next_item(timeout=0.5)
+                            except queue.Empty:
+                                now = time.monotonic()
+                                if self.total_audio_listeners() == 0 and now - last_activity >= 30.0:
+                                    # Close idle WebSocket when nobody is listening
+                                    break
+                                if now - last_keepalive >= 20.0:
+                                    ws.send(json.dumps({'keep_alive': True}))
+                                    last_keepalive = now
+                                continue
+                            if item is None:
+                                return
+
+                        current_item = item
+                        item = None
+
+                        utterance_id, target_language, text, generation, queued_at = current_item
                         if not self.has_current_audio_listener(target_language, generation):
                             continue
+                        if time.monotonic() - queued_at > self.TTS_MAX_UTTERANCE_AGE_S:
+                            logger.warning(f"[{self.session_id}] Skipping stale TTS utterance {utterance_id}")
+                            continue
+
+                        utterance_id, target_language, text, generation, queued_at = self._coalesce_tts_item(
+                            current_item, deferred_items
+                        )
 
                         voice = Config.TTS_VOICE
                         if voice not in Config.TTS_VOICES:
@@ -446,67 +714,104 @@ class SonioxClient:
                             )
                             voice = 'Maya'
 
-                        stream_id = f"{self.session_id}-{utterance_id}"
-                        ws.send(json.dumps({
-                            "stream_id": stream_id,
-                            "model": "tts-rt-v2",
-                            "voice": voice,
-                            "language": target_language,
-                            "audio_format": "pcm_s16le",
-                            "sample_rate": Config.TTS_SAMPLE_RATE
-                        }))
-                        ws.send(json.dumps({
-                            "stream_id": stream_id,
-                            "text": text,
-                            "text_end": False
-                        }))
-                        ws.send(json.dumps({
-                            "stream_id": stream_id,
-                            "text": "",
-                            "text_end": True
-                        }))
+                        pending_count = self.tts_queue.qsize() + len(deferred_items)
+                        speed, want_reduce_silence = self._compute_tts_pacing(
+                            target_language, queued_at, pending_count=pending_count
+                        )
 
-                        while not self.should_stop.is_set():
-                            response = json.loads(ws.recv())
-                            if response.get('error_code') is not None:
-                                self._broadcast_error(
-                                    f"TTS {response['error_code']}: {response.get('error_message', 'Unknown error')}"
-                                )
+                        # Allow one automatic retry without reduce_silence if Soniox rejects it
+                        for attempt in range(2):
+                            use_reduce_silence = want_reduce_silence and self._tts_supports_reduce_silence
+                            stream_id = f"{self.session_id}-{utterance_id}-{attempt}"
+                            stream_config = {
+                                "stream_id": stream_id,
+                                "model": "tts-rt-v2",
+                                "voice": voice,
+                                "language": target_language,
+                                "audio_format": "pcm_s16le",
+                                "sample_rate": Config.TTS_SAMPLE_RATE,
+                                "speed": speed,
+                            }
+                            if use_reduce_silence:
+                                stream_config["reduce_silence"] = True
+
+                            ws.send(json.dumps(stream_config))
+                            ws.send(json.dumps({
+                                "stream_id": stream_id,
+                                "text": text,
+                                "text_end": True,
+                            }))
+                            last_activity = time.monotonic()
+                            last_keepalive = last_activity
+
+                            retry_without_silence_reduction = False
+                            while not self.should_stop.is_set():
+                                raw_msg = ws.recv(timeout=15.0)
+                                response = json.loads(raw_msg)
+                                resp_stream_id = response.get('stream_id')
+                                if resp_stream_id and resp_stream_id != stream_id:
+                                    continue
+
+                                if response.get('error_code') is not None:
+                                    err_msg = response.get('error_message', 'Unknown error')
+                                    logger.warning(
+                                        f"[{self.session_id}] TTS error {response['error_code']}: {err_msg}"
+                                    )
+                                    # Drain matching terminated event so next stream stays in sync
+                                    if not response.get('terminated'):
+                                        drain_deadline = time.monotonic() + 2.0
+                                        while time.monotonic() < drain_deadline:
+                                            try:
+                                                tail = json.loads(ws.recv(timeout=0.5))
+                                                if tail.get('stream_id') in (None, stream_id) and tail.get('terminated'):
+                                                    break
+                                            except TimeoutError:
+                                                break
+                                    if use_reduce_silence and 'silence' in err_msg.lower() and attempt == 0:
+                                        logger.warning(
+                                            f"[{self.session_id}] Disabling reduce_silence for TTS and retrying"
+                                        )
+                                        self._tts_supports_reduce_silence = False
+                                        retry_without_silence_reduction = True
+                                    else:
+                                        self._broadcast_error(f"TTS {response['error_code']}: {err_msg}")
+                                    break
+
+                                audio_b64 = response.get('audio')
+                                if audio_b64:
+                                    audio_bytes = base64.b64decode(audio_b64)
+                                    if self.has_current_audio_listener(target_language, generation):
+                                        self._record_tts_audio_duration(target_language, len(audio_bytes))
+                                        self.socketio.emit('tts_audio', {
+                                            'session_id': self.session_id,
+                                            'target_language': target_language,
+                                            'utterance_id': utterance_id,
+                                            'sample_rate': Config.TTS_SAMPLE_RATE,
+                                            'speed': speed,
+                                            'audio': audio_bytes,
+                                        }, room=self.audio_listener_room(self.session_id, target_language))
+
+                                if response.get('terminated'):
+                                    break
+
+                            last_activity = time.monotonic()
+                            last_keepalive = last_activity
+                            if not retry_without_silence_reduction:
                                 break
-
-                            audio_b64 = response.get('audio')
-                            if audio_b64:
-                                if self.has_current_audio_listener(target_language, generation):
-                                    self.socketio.emit('tts_audio', {
-                                        'session_id': self.session_id,
-                                        'target_language': target_language,
-                                        'utterance_id': utterance_id,
-                                        'sample_rate': Config.TTS_SAMPLE_RATE,
-                                        'audio': base64.b64decode(audio_b64)
-                                    }, room=self.audio_listener_room(self.session_id, target_language))
-
-                            if response.get('terminated'):
-                                break
+            except TimeoutError:
+                if not self.should_stop.is_set():
+                    logger.warning(f"[{self.session_id}] TTS stream timed out waiting for Soniox; reconnecting")
+                    self._drain_stale_tts_queue(deferred_items)
             except ConnectionClosed:
                 if not self.should_stop.is_set():
                     logger.warning(f"[{self.session_id}] TTS connection closed; reconnecting")
+                    self._drain_stale_tts_queue(deferred_items)
             except Exception as e:
                 if not self.should_stop.is_set():
                     logger.error(f"[{self.session_id}] TTS worker error: {e}", exc_info=True)
-                    time.sleep(2)
-
-    def _broadcast_source_audio(self, audio_chunk: bytes):
-        """Broadcast source audio metadata for future client playback consumers."""
-        if not audio_chunk:
-            return
-        try:
-            self.socketio.emit('source_audio', {
-                'session_id': self.session_id,
-                'sample_rate': Config.AUDIO_RATE,
-                'audio': audio_chunk
-            }, room=self.session_id)
-        except Exception as e:
-            logger.error(f"[{self.session_id}] Error broadcasting source audio: {e}")
+                    self._drain_stale_tts_queue(deferred_items)
+                    self.should_stop.wait(backoff)
+                    backoff = min(backoff * 2.0, 8.0)
     
     def _soniox_worker(self):
         """
@@ -531,6 +836,7 @@ class SonioxClient:
             return
             
         SONIOX_WEBSOCKET_URL = "wss://stt-rt.soniox.com/transcribe-websocket"
+        backoff = 1.0
         
         while not self.should_stop.is_set():
             try:
@@ -697,85 +1003,110 @@ class SonioxClient:
                     }
                 }
                 
-                # Connect to WebSocket (with explicit timeouts for stuck network robustness)
-                with connect(SONIOX_WEBSOCKET_URL, open_timeout=10, close_timeout=5) as ws:
+                # Discard stale buffered audio before opening a new Soniox connection
+                # so reconnects resume live instead of bursting old audio into Soniox.
+                dropped_stale = self._drain_audio_queue(keep_latest=4)
+                if dropped_stale:
+                    logger.info(f"[{self.session_id}] Drained {dropped_stale} stale audio chunk(s) before connecting")
+
+                # Connect to WebSocket (with explicit timeouts and ping/pong heartbeats)
+                with connect(
+                    SONIOX_WEBSOCKET_URL,
+                    open_timeout=10,
+                    close_timeout=5,
+                    ping_interval=20,
+                    ping_timeout=15,
+                ) as ws:
                     logger.info(f"[{self.session_id}] Connected to Soniox API")
-                    
+                    connected_at = time.monotonic()
+
                     # Send configuration first
                     ws.send(json.dumps(config))
-                    
+
+                    # Per-connection close signal (NEVER set self.should_stop on a WS error!)
+                    conn_closed = threading.Event()
+
                     # Start audio streaming thread
                     def stream_audio():
+                        last_sent_at = time.monotonic()
                         try:
-                            while not self.should_stop.is_set():
+                            while not self.should_stop.is_set() and not conn_closed.is_set():
                                 try:
                                     chunk = self.audio_queue.get(timeout=0.1)
                                     if chunk:
-                                        try:
-                                            ws.send(chunk)
-                                            self.bytes_sent += len(chunk)
-                                        except (ConnectionClosedOK, ConnectionClosedError) as e:
-                                            logger.info(f"[{self.session_id}] WebSocket closed while sending audio: {e}")
-                                            # Stop further attempts to send
-                                            self.should_stop.set()
-                                            break
+                                        ws.send(chunk)
+                                        self.bytes_sent += len(chunk)
+                                        last_sent_at = time.monotonic()
                                 except queue.Empty:
+                                    # Send STT keepalive during silent/paused periods so Soniox
+                                    # doesn't drop the session after its 20s idle timeout.
+                                    now = time.monotonic()
+                                    if now - last_sent_at >= 10.0:
+                                        ws.send(json.dumps({"type": "keepalive"}))
+                                        last_sent_at = now
                                     continue
+                        except (ConnectionClosedOK, ConnectionClosedError) as e:
+                            logger.warning(f"[{self.session_id}] WebSocket closed while sending audio: {e}")
+                            conn_closed.set()
                         except Exception as e:
-                            # Only log unexpected errors
                             logger.error(f"[{self.session_id}] Audio streaming error: {e}", exc_info=True)
+                            conn_closed.set()
                         finally:
-                            # Send empty string to signal end of audio
-                            try:
-                                if not getattr(ws, 'closed', False):
+                            # Only signal end-of-audio on graceful session shutdown
+                            if self.should_stop.is_set() and not conn_closed.is_set():
+                                try:
                                     ws.send("")
                                     logger.info(f"[{self.session_id}] Sent end-of-audio signal")
-                            except Exception:
-                                # Ignore errors here; connection may already be closed
-                                pass
-                    
-                    audio_thread = threading.Thread(target=stream_audio, daemon=True)
+                                except Exception:
+                                    pass
+
+                    audio_thread = threading.Thread(
+                        target=stream_audio,
+                        daemon=True,
+                        name=f"soniox-audio-{self.session_id}",
+                    )
                     audio_thread.start()
-                    
+
                     # Process responses
                     # Track tokens by language for aggregation
                     current_language = None
                     last_final_orig = None
                     last_final_trans = None
-                
+
                     try:
-                        while not self.should_stop.is_set():
+                        while not self.should_stop.is_set() and not conn_closed.is_set():
                             try:
-                                message = ws.recv(timeout=0.1)
+                                message = ws.recv(timeout=0.25)
                                 response = json.loads(message)
-                                
+
                                 # Check for errors
                                 if response.get('error_code') is not None:
                                     error_msg = f"{response['error_code']}: {response.get('error_message', 'Unknown error')}"
                                     logger.error(f"[{self.session_id}] Soniox error: {error_msg}")
                                     if hasattr(self, '_broadcast_error'):
                                         self._broadcast_error(error_msg)
+                                    conn_closed.set()
                                     break
                                 # Process tokens
                                 tokens = response.get('tokens', [])
                                 if tokens:
                                     self.results_received += 1
-                                    
+                                    backoff = 1.0
+
                                     # Separate original and translated tokens
                                     original_tokens = []
                                     translated_tokens = []
                                     packet_source_languages = []
-                                    
-                                    logger.info(f"[{self.session_id}] Tokens: {tokens}")
+
+                                    logger.debug(f"[{self.session_id}] Tokens: {tokens}")
                                     for token in tokens:
                                         text = token.get('text', '')
-                                        is_final = token.get('is_final', False)
                                         language = token.get('language', 'en')
                                         translation_status = token.get('translation_status', 'none')
-                                        
+
                                         if not text or text in ['<end>', '<fin>']:
                                             continue
-                                        
+
                                         if translation_status == 'translation':
                                             translated_tokens.append(token)
                                             source_language = token.get('source_language')
@@ -797,11 +1128,11 @@ class SonioxClient:
                                         f"translation_final={any(t.get('is_final') for t in translated_tokens)}, "
                                         f"selected_source={current_language}"
                                     )
-                                    
+
                                     # Determine if the phrase is fully final
                                     has_orig_final = any(t.get('is_final') for t in original_tokens)
                                     has_trans_final = any(t.get('is_final') for t in translated_tokens)
-                                    
+
                                     is_fully_final = False
                                     if original_tokens and translated_tokens:
                                         is_fully_final = has_orig_final and has_trans_final
@@ -809,30 +1140,21 @@ class SonioxClient:
                                         is_fully_final = has_orig_final
                                     elif translated_tokens:
                                         is_fully_final = has_trans_final
-                                    
+
                                     # Build text from tokens by concatenating token texts
                                     # (tokens may already contain leading/trailing spaces).
-                                    original_text = ''.join(t.get('text', '') for t in original_tokens if t.get('text'))
-                                    translated_text = ''.join(t.get('text', '') for t in translated_tokens if t.get('text'))
-    
-                                    # Clean up common spacing/tokenization artifacts:
-                                    def clean_text(s: str) -> str:
-                                        if not s:
-                                            return s
-                                        #remove all vulgarities
-                                        s = re.sub(r'\b(fuck|shit|damn|bastard|penis|ass|bitch|dick|piss)\b', '#$%!', s, flags=re.IGNORECASE)
-                                        #remove all spanish vulgarities
-                                        s = re.sub(r'\b(joder|mierda|maldita sea|cabron|pene|culo|perra|polla|meada)\b', '#$%!', s, flags=re.IGNORECASE)
-                                        return s.strip()
-    
-                                    original_text = clean_text(original_text)
-                                    translated_text = clean_text(translated_text)
-                                    
+                                    original_text = _clean_translation_text(
+                                        ''.join(t.get('text', '') for t in original_tokens if t.get('text'))
+                                    )
+                                    translated_text = _clean_translation_text(
+                                        ''.join(t.get('text', '') for t in translated_tokens if t.get('text'))
+                                    )
+
                                     # Broadcast if we have text
                                     if original_text or translated_text:
                                         if is_fully_final:
                                             if last_final_orig == original_text and last_final_trans == translated_text:
-                                                pass # Skip identical consecutive final broadcasts to prevent duplicate history
+                                                pass  # Skip identical consecutive final broadcasts to prevent duplicate history
                                             else:
                                                 last_final_orig = original_text
                                                 last_final_trans = translated_text
@@ -854,15 +1176,16 @@ class SonioxClient:
                                                 translated_text=translated_text,
                                                 is_final=False
                                             )
-                                
+
                                 # Check if session is finished
                                 if response.get('finished'):
                                     logger.info(f"[{self.session_id}] Soniox session finished")
+                                    conn_closed.set()
                                     break
-                                    
+
                             except TimeoutError:
-                                        # Normal timeout, continue loop
-                                        continue
+                                # Normal timeout, continue loop
+                                continue
                     except ConnectionClosedOK:
                         logger.info(f"[{self.session_id}] Soniox connection closed normally. Restarting...")
                     except ConnectionClosedError as e:
@@ -871,22 +1194,28 @@ class SonioxClient:
                             self._broadcast_error(f"Connection error: {e}. Reconnecting...")
                     except Exception as e:
                         logger.error(f"[{self.session_id}] Soniox connection exception: {e}")
-                        
-                    # Wait for audio thread to finish
+                    finally:
+                        conn_closed.set()
+
+                    # Wait for audio thread to finish cleanly before leaving `with connect(...)`
                     audio_thread.join(timeout=2)
-                    
+
+                    if time.monotonic() - connected_at >= 10.0:
+                        backoff = 1.0
+
                     if not self.should_stop.is_set():
-                        # Briefly wait before attempting to reconnect
-                        logger.info(f"[{self.session_id}] Waiting 2 seconds before reconnecting...")
-                        time.sleep(2)
-                    
+                        logger.info(f"[{self.session_id}] Waiting {backoff:.1f}s before reconnecting to Soniox...")
+                        self.should_stop.wait(backoff)
+                        backoff = min(backoff * 2.0, 10.0)
+
             except Exception as e:
                 logger.error(f"[{self.session_id}] Soniox worker error: {e}", exc_info=True)
                 if hasattr(self, '_broadcast_error'):
                     self._broadcast_error(f"Translation error: {str(e)}")
-                # If we get here it means we couldn't even connect. Backoff and retry.
+                # Backoff and retry until session is explicitly stopped
                 if not self.should_stop.is_set():
-                    time.sleep(5)
+                    self.should_stop.wait(backoff)
+                    backoff = min(backoff * 2.0, 10.0)
     
     def _broadcast_translation(self, original_lang: str, original_text: str, 
                              translated_text: str, is_final: bool):
@@ -938,7 +1267,7 @@ class SonioxClient:
 class AudioCapture:
     """
     Captures audio from local microphone/line-in and feeds to a SonioxClient.
-    Runs in a separate thread for non-blocking operation.
+    Cleanly releases ALSA/PortAudio handles on stop and supports automatic recovery.
     """
     
     def __init__(self, soniox_client: SonioxClient):
@@ -949,79 +1278,122 @@ class AudioCapture:
             soniox_client: SonioxClient instance to receive audio data
         """
         self.soniox_client = soniox_client
-        self.audio = pyaudio.PyAudio()
+        self.audio = None
         self.stream: Optional[pyaudio.Stream] = None
         self.is_active = False
         self.should_stop = threading.Event()
-        self.capture_thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self.last_audio_time = 0.0
+        self.overflow_count = 0
         
         logger.info(f"[{soniox_client.session_id}] AudioCapture initialized")
     
-    def start(self, retries: int = 2) -> bool:
+    def start(self, retries: int = 3) -> bool:
         """Start audio capture, retrying up to `retries` times on failure."""
-        if self.is_active:
-            logger.warning(f"[{self.soniox_client.session_id}] Audio capture already active")
-            return True
-        
-        self.is_active = True
-        self.should_stop.clear()
-        
-        for attempt in range(retries):
-            try:
-                # Open audio stream
-                self.stream = self.audio.open(
-                    format=Config.AUDIO_FORMAT,
-                    channels=Config.AUDIO_CHANNELS,
-                    rate=Config.AUDIO_RATE,
-                    input=True,
-                    frames_per_buffer=Config.AUDIO_CHUNK,
-                    stream_callback=self._audio_callback
-                )
-                self.stream.start_stream()
-                logger.info(f"[{self.soniox_client.session_id}] Audio capture started (attempt {attempt + 1})")
+        with self._lock:
+            if self.is_active:
+                logger.warning(f"[{self.soniox_client.session_id}] Audio capture already active")
                 return True
-            except Exception as e:
-                logger.warning(
-                    f"[{self.soniox_client.session_id}] Audio start attempt {attempt + 1} failed: {e}"
-                )
-                if attempt < retries - 1:
-                    logger.info(f"[{self.soniox_client.session_id}] Retrying audio in 2s...")
-                    time.sleep(2)
-        
-        logger.error(f"[{self.soniox_client.session_id}] All audio start attempts failed")
-        self.is_active = False
-        return False
-    
-    def stop(self):
-        """Stop audio capture"""
-        logger.info(f"[{self.soniox_client.session_id}] Stopping audio capture...")
-        self.is_active = False
-        self.should_stop.set()
-        
-        if self.stream:
+
+            self.should_stop.clear()
+
+            for attempt in range(retries):
+                try:
+                    self._cleanup_locked()
+                    self.audio = pyaudio.PyAudio()
+                    self.stream = self.audio.open(
+                        format=Config.AUDIO_FORMAT,
+                        channels=Config.AUDIO_CHANNELS,
+                        rate=Config.AUDIO_RATE,
+                        input=True,
+                        frames_per_buffer=Config.AUDIO_CHUNK,
+                        stream_callback=self._audio_callback
+                    )
+                    self.is_active = True
+                    self.last_audio_time = time.monotonic()
+                    self.stream.start_stream()
+                    logger.info(f"[{self.soniox_client.session_id}] Audio capture started (attempt {attempt + 1})")
+                    return True
+                except Exception as e:
+                    self.is_active = False
+                    self._cleanup_locked()
+                    logger.warning(
+                        f"[{self.soniox_client.session_id}] Audio start attempt {attempt + 1} failed: {e}"
+                    )
+                    if attempt < retries - 1:
+                        logger.info(f"[{self.soniox_client.session_id}] Retrying audio in 2s...")
+                        time.sleep(2)
+
+            logger.error(f"[{self.soniox_client.session_id}] All audio start attempts failed")
+            self.is_active = False
+            return False
+
+    def _cleanup_locked(self):
+        """Close PortAudio stream and terminate PyAudio instance. Caller must hold self._lock."""
+        if self.stream is not None:
             try:
-                self.stream.stop_stream()
+                if self.stream.is_active():
+                    self.stream.stop_stream()
+            except Exception as e:
+                logger.error(f"Error stopping audio stream: {e}")
+            try:
                 self.stream.close()
             except Exception as e:
-                logger.error(f"Error closing stream: {e}")
-        
+                logger.error(f"Error closing audio stream: {e}")
+            self.stream = None
+
+        if self.audio is not None:
+            try:
+                self.audio.terminate()
+            except Exception as e:
+                logger.error(f"Error terminating PyAudio: {e}")
+            self.audio = None
+    
+    def stop(self):
+        """Stop audio capture and immediately release ALSA/PortAudio resources."""
+        logger.info(f"[{self.soniox_client.session_id}] Stopping audio capture...")
+        with self._lock:
+            self.is_active = False
+            self.should_stop.set()
+            self._cleanup_locked()
         logger.info(f"[{self.soniox_client.session_id}] Audio capture stopped")
+
+    def is_healthy(self, max_silence_seconds: float = 10.0) -> bool:
+        """Return False if capture stopped delivering audio chunks or PortAudio stream stopped."""
+        if not self.is_active or self.stream is None:
+            return False
+        try:
+            if not self.stream.is_active():
+                return False
+        except Exception:
+            return False
+        if self.last_audio_time and (time.monotonic() - self.last_audio_time) > max_silence_seconds:
+            return False
+        return True
+
+    def restart(self) -> bool:
+        """Tear down and cleanly reopen the local audio capture stream."""
+        self.stop()
+        time.sleep(0.5)
+        return self.start(retries=2)
     
     def _audio_callback(self, in_data, frame_count, time_info, status):
-        """PyAudio callback - called for each audio chunk"""
+        """PyAudio real-time callback — keep strictly non-blocking (no logging or network I/O)."""
         if status:
-            logger.warning(f"Audio callback status: {status}")
+            self.overflow_count += 1
         
         if self.is_active and in_data:
+            self.last_audio_time = time.monotonic()
             self.soniox_client.add_audio(in_data)
-            self.soniox_client._broadcast_source_audio(in_data)
         
         return (None, pyaudio.paContinue)
     
     def __del__(self):
-        """Cleanup"""
-        if hasattr(self, 'audio'):
-            self.audio.terminate()
+        """Fallback cleanup if stop() was not called."""
+        try:
+            self.stop()
+        except Exception:
+            pass
 
 
 # ============================================================================
@@ -1246,6 +1618,7 @@ class SessionManager:
                         soniox_client.stop()
                         return False
                     session['audio_capture'] = audio_capture
+                    soniox_client.audio_capture = audio_capture
                 
                 self.sessions[session_id] = session
                 logger.info(f"Session '{session_id}' created (local_audio={use_local_audio}, testing={testing_mode})")
@@ -1283,6 +1656,7 @@ class SessionManager:
             session = self.sessions.pop(session_id)
             
         # Outside the lock, clean up threads so we don't block /health requests for 5 seconds
+        session['soniox_client'].audio_capture = None
         for socket_id, language in session['soniox_client'].clear_audio_listeners():
             room = session['soniox_client'].audio_listener_room(session_id, language)
             self.socketio.server.leave_room(socket_id, room, namespace='/')
@@ -1811,6 +2185,7 @@ def handle_stream_audio(data):
         "audio": <binary_data_base64_or_arraybuffer> 
     }
     """
+    data = data or {}
     session_id = data.get('session_id')
     audio_data = data.get('audio')
     
@@ -1826,19 +2201,19 @@ def handle_stream_audio(data):
     # Handle different audio data formats
     if isinstance(audio_data, str):
         # Base64 encoded
-        import base64
         try:
             audio_bytes = base64.b64decode(audio_data)
         except Exception as e:
             logger.error(f"Failed to decode audio: {e}")
             return
+    elif isinstance(audio_data, (bytes, bytearray)):
+        audio_bytes = bytes(audio_data)
     else:
-        # Assume it's already bytes
+        # Legacy list of uint8 integers
         audio_bytes = bytes(audio_data)
     
     # Feed audio to Soniox client
     session['soniox_client'].add_audio(audio_bytes)
-    session['soniox_client']._broadcast_source_audio(audio_bytes)
 
 
 # ============================================================================
